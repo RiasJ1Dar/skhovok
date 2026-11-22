@@ -34,6 +34,22 @@ internal static class UiRender
         session.UpdateSettings(s);
         session.Backup(new BackupProgress(), CancellationToken.None);
 
+        // Друга версія з масовою зміною: на «Огляді» — картка тривоги, у вікнах порівняння й пошуку — що показати.
+        // Друга копія — в окремій тимчасовій теці: так через Session.Backup проходить і її оновлення.
+        var mirrorDir = Path.Combine(Path.GetTempPath(), "skhovok-ui-mirror-" + Guid.NewGuid().ToString("N")[..8]);
+        File.WriteAllText(Path.Combine(data, "Тека-1", "акт.txt"), "змінено після першого бекапу");
+        File.WriteAllBytes(Path.Combine(data, "звіт.pdf"), new byte[200_001]);
+        var s2 = session.Settings.Clone();
+        s2.Guard.MinFiles = 1;
+        s2.Mirror = new() { Enabled = true, Path = mirrorDir };
+        session.UpdateSettings(s2);
+        session.Backup(new BackupProgress(), CancellationToken.None);
+        File.WriteAllText(Path.Combine(outDir, "session.txt"),
+            $"guard={session.LastGuard?.Suspicious} {session.LastGuard?.Summary}\nalert={session.ActiveGuard?.Summary}\n" +
+            $"mirror={session.LastMirror}\nlastRun={session.Local.LastRunOk} {session.Local.LastRunSummary}\n" +
+            $"mirrorFiles={Directory.EnumerateFiles(mirrorDir, "*", SearchOption.AllDirectories).Count()}\n");
+        Assert(Throws(() => session.Prune(new BackupProgress(), CancellationToken.None)), "чистка під час тривоги має бути заборонена");
+
         // Справжній цикл повідомлень, як у робочому запуску: кроки йдуть таймером, а не DoEvents.
         var main = new MainForm(session);
         var tabs = main.Controls.OfType<TabControl>().Single();
@@ -63,14 +79,40 @@ internal static class UiRender
                 steps.Enqueue(() => { });
             }
             steps.Enqueue(() => Snap(main, Path.Combine(outDir, $"{idx + 2}-{tabs.TabPages[idx].Text}.png")));
+            if (tabs.TabPages[idx].Text == "Обслуговування")
+            {
+                steps.Enqueue(() => tabs.TabPages[idx].AutoScrollPosition = new Point(0, 10_000));
+                steps.Enqueue(() => Snap(main, Path.Combine(outDir, $"{idx + 2}-{tabs.TabPages[idx].Text}-низ.png")));
+            }
         }
+        steps.Enqueue(() =>
+        {
+            var names = Snapshot.List(session.Repo);
+            Render(new DiffForm(Snapshot.Load(session.Repo, names[^2]), Snapshot.Load(session.Repo, names[^1])), Path.Combine(outDir, "9-порівняння.png"));
+            Render(new SearchForm(names.Select(n => Snapshot.Load(session.Repo, n)).ToList(), "акт"), Path.Combine(outDir, "9-пошук.png"));
+        });
+        steps.Enqueue(() => { session.AcknowledgeGuard(); main.RefreshOverview(); tabs.SelectedIndex = 0; });
+        steps.Enqueue(() => { });
+        steps.Enqueue(() => Snap(main, Path.Combine(outDir, "9-огляд-після-зняття-тривоги.png")));
         steps.Enqueue(main.Close);
         var timer = new System.Windows.Forms.Timer { Interval = 400 };
         timer.Tick += (_, _) => { if (steps.Count > 0) steps.Dequeue()(); else timer.Stop(); };
         main.Shown += (_, _) => timer.Start();
         Application.Run(main);
         try { Directory.Delete(work, true); } catch (IOException) { }
+        try { Directory.Delete(mirrorDir, true); } catch (IOException) { }
         return 0;
+    }
+
+    static bool Throws(Action a)
+    {
+        try { a(); return false; }
+        catch (InvalidOperationException) { return true; }
+    }
+
+    static void Assert(bool ok, string what)
+    {
+        if (!ok) throw new InvalidOperationException("Перевірка розмітки: " + what);
     }
 
     static void Render(Form f, string path)

@@ -14,6 +14,12 @@ static class Program
             return GDriveCommand.Run(args[1..]);
         if (args.Length > 0 && args[0] == "selftest")
             return SelfTestCommand.Run(args[1..]);
+        if (args.Length > 0 && args[0] == "notify-test")
+        {
+            // Перевірити, що сповіщення Windows доходять (і не вимкнені для Сховка в налаштуваннях системи).
+            Notifier.Show("Сховок: перевірка сповіщень", "Так виглядатиме сповіщення про збій бекапу за розкладом. Клік — відкрити Сховок.", error: false);
+            return 0;
+        }
         if (args.Length > 1 && args[0] == "hash" && args[1] != "--gui")
             return HashCommand.Run(args[1..]);
 
@@ -70,9 +76,11 @@ static class Program
     {
         AttachConsole(-1);
         void Say(string s) { Console.WriteLine(s); }
+        var local = LocalState.Load();
+        var scheduled = args[0] == "backup" && args.Contains("--scheduled");
+        var notify = scheduled && (LocalState.LoadSettings() ?? new()).Schedule.Notify;
         try
         {
-            var local = LocalState.Load();
             if (args[0] == "backup" && args.Contains("--if-due"))
             {
                 var sched = (LocalState.LoadSettings() ?? new()).Schedule;
@@ -101,8 +109,11 @@ static class Program
             int code;
             if (args[0] == "backup")
             {
-                var snap = session.Backup(p, cts.Token, scheduled: args.Contains("--scheduled"));
-                code = snap.IsComplete ? 0 : 1;
+                var snap = session.Backup(p, cts.Token, scheduled);
+                code = snap.IsComplete && session.Local.LastRunOk ? 0 : 1;
+                Thread.Sleep(400);
+                while (p.Log.TryDequeue(out var line)) Say(line);
+                if (notify) Notifier.AfterScheduledBackup(session);
             }
             else
             {
@@ -117,6 +128,7 @@ static class Program
         {
             Log.Write($"{string.Join(' ', args)}: ПОМИЛКА — {ex}");
             Say("ПОМИЛКА: " + ex.Message);
+            if (notify) Notifier.BackupFailed(local, ex.Message);
             return 2;
         }
     }

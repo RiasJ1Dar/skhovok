@@ -234,6 +234,50 @@ internal static class SelfTestCommand
         RestoreAndCompare(r, repo2, Snapshot.Load(repo2, after[0]), Path.Combine(work, "відновлено-після-чистки"), manifest2,
             "після чистки остання версія відновлюється повністю", checkEmptyDir: false);
 
+        // ── 7б. Шифрувальник ────────────────────────────────────
+        // ПК «заражено»: 60% файлів (найменші — щоб не вивантажувати зайвого) переписано випадковими байтами.
+        r.Step("Шифрувальник: масова зміна файлів → тривога, стара версія вціліла");
+        var calm = ChangeGuard.Evaluate(prev, latest, new GuardSetting { MinFiles = 10 });
+        r.Check(!calm.Suspicious, $"звичайні зміни бекапу №2 — без тривоги: {calm.Summary}");
+        var infected = Path.Combine(work, "заражений-ПК");
+        var resInf = new RestoreEngine(repo2, new BackupProgress()).Run(latest, infected);
+        r.Check(resInf.Ok, $"стан ПК перед зараженням відтворено: файлів {resInf.Files}");
+        var victims = Directory.EnumerateFiles(infected, "*", SearchOption.AllDirectories)
+            .Select(f => new FileInfo(f)).Where(f => f.Length > 0).OrderBy(f => f.Length).ToList();
+        victims = victims.Take(victims.Count * 6 / 10).ToList();
+        foreach (var v in victims) File.WriteAllBytes(v.FullName, RandomNumberGenerator.GetBytes((int)v.Length));
+        var infSources = Directory.GetDirectories(infected).Order(StringComparer.Ordinal)
+            .Select(d => new SourceSetting { Name = Path.GetFileName(d), Path = d }).ToList();
+        sw.Restart();
+        var s3 = new BackupEngine(repo2, FileCache.InMemory(), new BackupProgress()).Run(infSources);
+        var alarm = ChangeGuard.Evaluate(latest, s3, new GuardSetting { MinFiles = 10 });
+        r.Check(alarm.Suspicious, $"«зашифровано» {victims.Count} файлів → тривога: {alarm.Summary} ({sw.Elapsed.TotalSeconds:F1} с)");
+        // Як у бекапі за розкладом: при тривозі чистка не запускається — неушкоджена версія лишається.
+        var versions = Snapshot.List(repo2);
+        r.Check(versions.Contains(latest.Name) && versions.Contains(s3.Name), $"чистку пропущено: версій {versions.Count}, неушкоджена на місці");
+        RestoreAndCompare(r, repo2, Snapshot.Load(repo2, latest.Name), Path.Combine(work, "відновлено-до-зараження"), manifest2,
+            "відкат до версії перед зараженням: усі файли цілі", checkEmptyDir: false);
+        TryDelete(infected);
+
+        // ── 7в. Друга копія ─────────────────────────────────────
+        r.Step("Друга копія сховища на іншому носії");
+        var mirrorDir = Path.Combine(work, "друга-копія");
+        sw.Restart();
+        var mr = RepoMirror.Sync(repo2.Checksums, new FolderStorage(mirrorDir), new BackupProgress());
+        var mSecs = Math.Max(0.001, sw.Elapsed.TotalSeconds);
+        r.Check(mr.Copied == mr.Files && mr.Files > 0,
+            $"скопійовано {mr.Copied}/{mr.Files} файлів, {Format.Bytes(mr.BytesCopied)} за {mSecs:F1} с ({mr.BytesCopied / mSecs / 1e6:F1} МБ/с), кожен звірено за SHA-256");
+        r.Check(RepoMirror.Sync(repo2.Checksums, new FolderStorage(mirrorDir), new BackupProgress()).Copied == 0, "повторне оновлення без змін нічого не копіює");
+        using (var mirror = Repository.OpenWithPassword(new FolderStorage(mirrorDir), password))
+        {
+            r.Check(Snapshot.List(mirror).SequenceEqual(Snapshot.List(repo2)), "копія відкривається тим самим паролем, версії ті самі");
+            var mFull = new CheckEngine(mirror, new BackupProgress()).Run(full: true);
+            r.Check(mFull.Ok, $"повна перевірка копії: SHA-256 файлів {mFull.FilesHashed}, проблем {mFull.Problems.Count}");
+            RestoreAndCompare(r, mirror, Snapshot.Load(mirror, latest.Name), Path.Combine(work, "відновлено-з-копії"), manifest2,
+                "відновлення з другої копії без Google Drive", checkEmptyDir: false);
+        }
+        TryDelete(mirrorDir);
+
         // ── 8. Підміна в хмарі ──────────────────────────────────
         r.Step("Підміна одного байта в сховищі має бути помічена");
         var inner = repo2.Checksums.Inner;

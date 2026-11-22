@@ -37,9 +37,16 @@ internal sealed class MainForm : Form
 
     // огляд
     private readonly StatusCard _status = new();
-    private readonly Label _factStorage = Fact(), _factVersions = Fact(), _factSources = Fact(), _factSchedule = Fact(), _factCheck = Fact(), _factLast = Fact();
+    private readonly Label _factStorage = Fact(), _factVersions = Fact(), _factSources = Fact(), _factSchedule = Fact(), _factCheck = Fact(), _factLast = Fact(), _factMirror = Fact();
     private readonly Label _gdriveHint = Ui.Text("", color: Ui.Muted);
     private readonly Button _goSchedule = Ui.Secondary("Налаштувати розклад…");
+    private readonly Button _guardDiff = Ui.Primary("Переглянути зміни…");
+    private readonly Button _guardOk = Ui.Secondary("Це мої зміни — зняти тривогу");
+    private readonly FlowLayoutPanel _guardRow = Ui.Row();
+
+    // швидкість і скільки лишилось
+    private readonly Stopwatch _clock = new();
+    private RateMeter _readRate = new(), _upRate = new();
 
     static Label Fact() { var l = Ui.Text(""); l.MaximumSize = new Size(640, 0); return l; }
 
@@ -57,6 +64,9 @@ internal sealed class MainForm : Form
     private readonly ListView _snapList = new() { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, HideSelection = false, MultiSelect = false };
     private readonly TreeView _tree = new() { Dock = DockStyle.Fill, HideSelection = false };
     private Snapshot? _openSnap;
+    /// <summary>Знімки незмінні (ім'я = вміст), тож раз завантажений можна тримати — на Google Drive це економить завантаження.</summary>
+    private readonly Dictionary<string, Snapshot> _snapCache = new(StringComparer.Ordinal);
+    private readonly TextBox _search = new() { Width = 220, PlaceholderText = "назва файлу або *.docx" };
     private bool _splitPlaced;
     private Dictionary<string, List<SnapshotEntry>> _children = [];
 
@@ -76,7 +86,12 @@ internal sealed class MainForm : Form
         (DayOfWeek.Saturday, "щосуботи"), (null, "щодня"),
     ];
     private readonly DateTimePicker _schedAt = new() { Format = DateTimePickerFormat.Custom, CustomFormat = "HH:mm", ShowUpDown = true, Width = 80 };
-    private readonly NumericUpDown _fullEvery = Num(90);
+    private readonly NumericUpDown _fullEvery = Num(90), _repackEvery = Num(365), _guardPct = Num(100);
+    private readonly CheckBox _notify = new() { Text = "Сповіщати Windows, якщо бекап за розкладом не вдався, знайшов проблеми чи підозрілі зміни", AutoSize = true };
+    private readonly CheckBox _guardOn = new() { Text = "Стежити за масовими змінами файлів; тривога, якщо за один бекап змінено або видалено від", AutoSize = true, Margin = new Padding(0, 6, 4, 0) };
+    private readonly CheckBox _mirrorOn = new() { Text = "Після кожного бекапу оновлювати копію в теці:", AutoSize = true, Margin = new Padding(0, 6, 4, 0) };
+    private readonly TextBox _mirrorPath = new() { Width = 420, ReadOnly = true };
+    private readonly Label _mirrorStatus = Ui.Text("", color: Ui.Muted);
 
     static NumericUpDown Num(int max = 999) => new() { Minimum = 0, Maximum = max, Width = 70 };
 
@@ -191,6 +206,18 @@ internal sealed class MainForm : Form
         var col = Ui.Column();
         col.Dock = DockStyle.Top;
         col.Controls.Add(_status);
+        _guardDiff.Click += async (_, _) => await ShowGuardDiff();
+        _guardOk.Click += (_, _) =>
+        {
+            if (MessageBox.Show(this, "Ви переглянули зміни і впевнені, що їх зробили ви (або програма, якій довіряєте)?\n\n" +
+                    "Після цього чистка знову видалятиме старі версії за політикою. Якщо файли зашифровано вірусом — НЕ знімайте тривогу: " +
+                    "спершу відновіть файли з попередньої версії.", "Зняти тривогу", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            _s.AcknowledgeGuard();
+            RefreshOverview();
+        };
+        _guardRow.Controls.AddRange([_guardDiff, _guardOk]);
+        _guardRow.Visible = false;
+        col.Controls.Add(_guardRow);
 
         var row = Ui.Row();
         var backup = Ui.Primary("Зробити бекап зараз");
@@ -216,7 +243,7 @@ internal sealed class MainForm : Form
         foreach (var (name, value) in new (string, Label)[]
         {
             ("Сховище", _factStorage), ("Останній бекап", _factLast), ("Версії", _factVersions),
-            ("Теки", _factSources), ("Розклад", _factSchedule), ("Перевірка", _factCheck),
+            ("Теки", _factSources), ("Розклад", _factSchedule), ("Перевірка", _factCheck), ("Друга копія", _factMirror),
         })
         {
             facts.Controls.Add(Ui.Text(name, color: Ui.Muted));
@@ -360,9 +387,18 @@ internal sealed class MainForm : Form
         restoreAll.Click += (_, _) => StartRestore("");
         var errors = Ui.Secondary("Помилки знімка");
         errors.Click += (_, _) => ShowSnapErrors();
-        row.Controls.AddRange([refresh, restoreSel, restoreAll, errors]);
+        var diff = Ui.Secondary("Що змінилось…");
+        diff.Click += async (_, _) => await ShowSelectedDiff();
+        row.Controls.AddRange([refresh, restoreSel, restoreAll, diff, errors]);
         _lockWhileBusy.AddRange([restoreSel, restoreAll]);
         top.Controls.Add(row);
+        var row2 = Ui.Row();
+        var find = Ui.Secondary("Знайти в усіх версіях");
+        find.Click += async (_, _) => await SearchAllVersions();
+        _search.KeyDown += async (_, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; await SearchAllVersions(); } };
+        row2.Controls.AddRange([Ui.Text("Пошук файлу:"), _search, find,
+            Ui.Text("— у якій версії файл ще цілий", color: Ui.Muted)]);
+        top.Controls.Add(row2);
         page.Controls.Add(split);
         page.Controls.Add(top);
         return page;
@@ -395,6 +431,17 @@ internal sealed class MainForm : Form
         r4b.Controls.Add(_fullEvery);
         r4b.Controls.Add(Ui.Text("днів (0 — ніколи)"));
         col.Controls.Add(r4b);
+        var r4c = Ui.Row();
+        _notify.Checked = _s.Settings.Schedule.Notify;
+        _notify.Margin = new Padding(0, 6, 6, 0);
+        var testNotify = Ui.Secondary("Показати пробне");
+        testNotify.Click += (_, _) =>
+        {
+            // Окремим процесом — так само, як його покаже бекап за розкладом.
+            if (Environment.ProcessPath is { } exe) Process.Start(exe, "notify-test");
+        };
+        r4c.Controls.AddRange([_notify, testNotify]);
+        col.Controls.Add(r4c);
         col.Controls.Add(_schedStatus);
 
         // ── Версії ──
@@ -421,6 +468,51 @@ internal sealed class MainForm : Form
         r3.Controls.Add(prune);
         r3.Controls.Add(Ui.Text("Після бекапу за розкладом чистка робиться сама; ця кнопка ще й перепаковує — звільняє більше місця.", color: Ui.Muted));
         col.Controls.Add(r3);
+        var r3b = Ui.Row();
+        _repackEvery.Value = Math.Clamp(_s.Settings.Schedule.RepackDays, 0, 365);
+        r3b.Controls.Add(Ui.Text("Автоматична чистка ще й перепаковує раз на"));
+        r3b.Controls.Add(_repackEvery);
+        r3b.Controls.Add(Ui.Text("днів (0 — ніколи)"));
+        col.Controls.Add(r3b);
+        col.Controls.Add(Ui.Text("Перепаковка звільняє місце від видалених версій, але завантажує напівпорожні пакети з хмари — тому не щоразу.", color: Ui.Muted));
+
+        // ── Шифрувальники ──
+        col.Controls.Add(Ui.Text("Захист від вірусів-шифрувальників", 12f, FontStyle.Bold));
+        col.Controls.Add(Ui.Text("Вірус шифрує файли на місці — і наступні бекапи збережуть уже зіпсовані копії, а чистка видалить добрі. " +
+            "Тому, якщо за один бекап змінилась чи зникла велика частка файлів, програма піднімає тривогу і не видаляє старі версії, " +
+            "доки ви не переглянете зміни.", color: Ui.Muted));
+        var g1 = Ui.Row();
+        _guardOn.Checked = _s.Settings.Guard.Enabled;
+        _guardPct.Minimum = 1;
+        _guardPct.Value = Math.Clamp(_s.Settings.Guard.ThresholdPercent, 1, 100);
+        g1.Controls.AddRange([_guardOn, _guardPct, Ui.Text("% файлів")]);
+        col.Controls.Add(g1);
+
+        // ── Друга копія ──
+        col.Controls.Add(Ui.Text("Друга копія (правило 3-2-1)", 12f, FontStyle.Bold));
+        col.Controls.Add(Ui.Text("Повна зашифрована копія сховища на іншому носії: зовнішній диск, флешка, мережева тека. " +
+            "Відкривається тим самим паролем, навіть якщо з Google щось трапиться. Кожен файл після копіювання звіряється з SHA-256. " +
+            "Якщо носій не під'єднано — пропускається без помилки.", color: Ui.Muted));
+        var m1 = Ui.Row();
+        _mirrorOn.Checked = _s.Settings.Mirror.Enabled;
+        _mirrorPath.Text = _s.Settings.Mirror.Path;
+        var pick = Ui.Secondary("Обрати…");
+        pick.Click += (_, _) => PickMirrorFolder();
+        var mirrorNow = Ui.Secondary("Оновити копію зараз");
+        mirrorNow.Click += (_, _) => StartMirror();
+        m1.Controls.AddRange([_mirrorOn, _mirrorPath]);
+        var m2 = Ui.Row();
+        m2.Controls.AddRange([pick, mirrorNow]);
+        _mirrorOn.CheckedChanged += (_, _) =>
+        {
+            if (!_mirrorOn.Checked || _mirrorPath.Text.Length > 0) return;
+            PickMirrorFolder();
+            if (_mirrorPath.Text.Length == 0) _mirrorOn.Checked = false;
+        };
+        col.Controls.Add(m1);
+        col.Controls.Add(m2);
+        col.Controls.Add(_mirrorStatus);
+        _lockWhileBusy.Add(mirrorNow);
 
         // ── Перевірка ──
         col.Controls.Add(Ui.Text("Перевірка сховища", 12f, FontStyle.Bold));
@@ -438,9 +530,10 @@ internal sealed class MainForm : Form
         col.Controls.Add(r1);
 
         // Числа й прапорці зберігаються одразу; розклад у Windows — лише кнопкою «Застосувати розклад».
-        foreach (var n in new[] { _keepLast, _keepDaily, _keepWeekly, _keepMonthly, _fullEvery, _threads })
+        foreach (var n in new[] { _keepLast, _keepDaily, _keepWeekly, _keepMonthly, _fullEvery, _threads, _repackEvery, _guardPct })
             n.ValueChanged += (_, _) => { SaveMaintenanceSettings(); UpdateMaintenanceTexts(); };
-        _verifyHashes.CheckedChanged += (_, _) => { SaveMaintenanceSettings(); UpdateMaintenanceTexts(); };
+        foreach (var c in new[] { _verifyHashes, _notify, _guardOn, _mirrorOn })
+            c.CheckedChanged += (_, _) => { SaveMaintenanceSettings(); UpdateMaintenanceTexts(); };
         UpdateMaintenanceTexts();
 
         col.Controls.Add(Ui.Text("Безпека", 12f, FontStyle.Bold));
@@ -482,7 +575,51 @@ internal sealed class MainForm : Form
             (Scheduler.IsEnabled() ? $"Зараз: {sched.Describe()}, наступний — {HumanNext(sched.NextSlot(DateTime.Now))}. " : "Зараз розклад вимкнено. ") +
             (last is { } l ? $"Останній вдалий бекап — {Human(l)}" + (sched.BackupDue(l, DateTime.Now) ? " (ПРОСТРОЧЕНО)" : "") + ". " : "Вдалого бекапу з цього ПК ще не було. ") +
             (fc is { } f ? $"Остання повна перевірка — {Human(f)}." : "Повної перевірки ще не було.");
-        _retentionText.Text = _s.Settings.Retention.Describe();
+        _retentionText.Text = _s.Settings.Retention.Describe() +
+            (sched.RepackDays > 0 && _s.Local.LastRepackUtc.TryGetValue(_s.Repo.Config.RepoId, out var rp) ? $" Остання перепаковка — {Human(rp.ToLocalTime())}." : "");
+        var m = _s.Settings.Mirror;
+        _mirrorStatus.Text = m.Path.Length == 0 ? "Теку для другої копії не вибрано."
+            : (Session.MirrorReachable(m.Path) ? "Носій під'єднано. " : "Носій зараз НЕ під'єднано. ") +
+              (_s.LastMirror is { } lm ? $"Остання копія — {Human(lm.ToLocalTime())}." : "Копію ще не робили.") +
+              (m.Enabled ? "" : " Автоматичне оновлення вимкнено.");
+    }
+
+    private void PickMirrorFolder()
+    {
+        using var d = new FolderBrowserDialog { Description = "Тека для другої копії — на іншому диску чи флешці (порожня або з попередньою копією)", UseDescriptionForTitle = true };
+        if (d.ShowDialog(this) != DialogResult.OK) return;
+        var path = d.SelectedPath;
+        if (!StorageLocation.IsDrive(_s.Local.RepoPath))
+        {
+            var repo = Path.GetFullPath(_s.Local.RepoPath).TrimEnd('\\') + "\\";
+            var full = Path.GetFullPath(path).TrimEnd('\\') + "\\";
+            if (full.StartsWith(repo, StringComparison.OrdinalIgnoreCase) || repo.StartsWith(full, StringComparison.OrdinalIgnoreCase))
+            { Ui.Error(this, "Друга копія не може бути в теці сховища чи містити її — оберіть інший носій."); return; }
+            if (string.Equals(Path.GetPathRoot(full), Path.GetPathRoot(repo), StringComparison.OrdinalIgnoreCase) &&
+                MessageBox.Show(this, "Ця тека на тому самому диску, що й сховище: якщо диск вийде з ладу, загинуть обидві копії. Усе одно обрати?",
+                    "Друга копія", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+        }
+        _mirrorPath.Text = path;
+        _mirrorOn.Checked = true;
+        SaveMaintenanceSettings();
+        UpdateMaintenanceTexts();
+        RefreshOverview();
+        if (MessageBox.Show(this, "Зробити другу копію зараз? Перший раз копіюється все сховище" +
+                (StorageLocation.IsDrive(_s.Local.RepoPath) ? " (завантажується з Google Drive)" : "") + ", далі — лише нове.",
+                "Друга копія", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+            StartMirror();
+    }
+
+    private void StartMirror()
+    {
+        if (_s.Settings.Mirror.Path.Length == 0) { PickMirrorFolder(); return; }
+        RunOp("Друга копія", (p, ct) =>
+        {
+            var r = _s.Mirror(p, ct);
+            return r is null
+                ? $"Носій {Path.GetPathRoot(_s.Settings.Mirror.Path)} не під'єднано — копію не оновлено."
+                : $"Друга копія оновлена: скопійовано {r.Copied:N0} файлів ({Format.Bytes(r.BytesCopied)}), кожен звірено за SHA-256; видалено застарілих {r.Deleted:N0}.";
+        });
     }
 
     private static string Summ(Core.Maintenance.CheckResult r) =>
@@ -508,7 +645,11 @@ internal sealed class MainForm : Form
             Day = withSchedule ? ScheduleDays[Math.Max(0, _schedDay.SelectedIndex)].Day : old.Day,
             VerifyHashes = _verifyHashes.Checked,
             FullCheckDays = (int)_fullEvery.Value,
+            RepackDays = (int)_repackEvery.Value,
+            Notify = _notify.Checked,
         };
+        s.Guard = new GuardSetting { Enabled = _guardOn.Checked, ThresholdPercent = (int)_guardPct.Value, MinFiles = _s.Settings.Guard.MinFiles };
+        s.Mirror = new MirrorSetting { Enabled = _mirrorOn.Checked && _mirrorPath.Text.Length > 0, Path = _mirrorPath.Text };
         _s.UpdateSettings(s);
         if (!_busy) _phase.Text = "Налаштування збережено.";
     }
@@ -561,15 +702,22 @@ internal sealed class MainForm : Form
 
     // ───────────── огляд ─────────────
 
-    private void RefreshOverview()
+    internal void RefreshOverview()
     {
         var sched = _s.Settings.Schedule;
         var schedOn = Scheduler.IsEnabled();
         var lastOk = _s.Local.LastBackupOk()?.ToLocalTime();
         var now = DateTime.Now;
 
-        // Картка стану: одна відповідь на «чи все гаразд».
-        if (_s.Local.LastRunUtc is { } t && !_s.Local.LastRunOk)
+        // Картка стану: одна відповідь на «чи все гаразд». Підозра на шифрувальник — найважливіше.
+        var guard = _s.ActiveGuard;
+        _guardRow.Visible = guard is not null;
+        if (guard is not null)
+            _status.Show(StatusLevel.Bad, "Підозріло багато змін у файлах",
+                $"Бекап {Human(guard.TimeUtc.ToLocalTime())}: {guard.Summary}. Так буває, коли вірус-шифрувальник псує файли. " +
+                "Старі версії не видалятимуться, доки ви не перевірите. Перегляньте зміни: якщо файли пошкоджено — відновіть їх з попередньої версії; " +
+                "якщо зміни ваші — зніміть тривогу.");
+        else if (_s.Local.LastRunUtc is { } t && !_s.Local.LastRunOk)
             _status.Show(StatusLevel.Bad, "Остання операція не вдалася",
                 $"{_s.Local.LastRunKind} {Human(t.ToLocalTime())}: {_s.Local.LastRunSummary}. Подробиці — у вкладці «Журнал».");
         else if (lastOk is null)
@@ -609,6 +757,13 @@ internal sealed class MainForm : Form
             : "вимкнено";
         _factCheck.Text = (_s.Local.LastFullCheck(_s.Repo.Config.RepoId)?.ToLocalTime() is { } fc ? $"повна — {Human(fc)}" : "повної ще не було") +
                           (sched.FullCheckDays > 0 ? $"; за розкладом раз на {sched.FullCheckDays} дн." : "");
+        var mirror = _s.Settings.Mirror;
+        _factMirror.Text = !mirror.Enabled || mirror.Path.Length == 0
+            ? "немає — лише одна копія (вкладка «Обслуговування»)"
+            : $"{mirror.Path}; " + (_s.LastMirror is { } lm ? $"оновлено {Human(lm.ToLocalTime())}" : "ще не оновлювалась") +
+              (Session.MirrorReachable(mirror.Path) ? "" : "; носій зараз не під'єднано");
+        _factMirror.ForeColor = !mirror.Enabled ? Ui.Muted
+            : _s.LastMirror is { } m2 && DateTime.UtcNow - m2 < TimeSpan.FromDays(15) ? SystemColors.ControlText : Ui.Warn;
         _gdriveHint.Text = StorageLocation.IsDrive(_s.Local.RepoPath)
             ? "Сховище прямо в Google Drive (API): кожен файл після завантаження звіряється з MD5, який порахував Google, " +
               "а швидка перевірка звіряє всі файли в хмарі без завантаження. Бекап завершено — значить, усе вже в хмарі."
@@ -625,19 +780,26 @@ internal sealed class MainForm : Form
         RunOp("Бекап", (p, ct) =>
         {
             var snap = _s.Backup(p, ct);
-            return snap.IsComplete
+            return (snap.IsComplete
                 ? $"Бекап готовий: {snap.FileCount:N0} файлів, нових даних {Format.Bytes(snap.NewBytes)}, записано {Format.Bytes(snap.UploadedBytes)}."
-                : $"Бекап зроблено, але {snap.Errors.Count} файлів НЕ збережено (див. «Версії» → «Помилки знімка» або журнал).";
+                : $"Бекап зроблено, але {snap.Errors.Count} файлів НЕ збережено (див. «Версії» → «Помилки знімка» або журнал).")
+                + (_s.LastGuard is { Suspicious: true } ? " УВАГА: підозріло багато змін у файлах — див. «Огляд»." : "");
         }, afterOk: () => _snapList.Items.Clear());
     }
 
     private void StartRestore(string filter)
     {
         if (_openSnap is null) { Ui.Error(this, "Спершу оберіть версію (дату) ліворуч."); return; }
-        using var d = new FolderBrowserDialog { Description = "Куди відновити (краще нова порожня тека)", UseDescriptionForTitle = true };
+        StartRestore(_openSnap, filter);
+    }
+
+    private void StartRestore(Snapshot snap, string filter)
+    {
+        if (_busy) { Ui.Error(this, "Зараз уже йде інша операція — дочекайтесь її завершення."); return; }
+        var when = snap.TimeUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm");
+        using var d = new FolderBrowserDialog { Description = $"Куди відновити з версії {when} (краще нова порожня тека)", UseDescriptionForTitle = true };
         if (d.ShowDialog(this) != DialogResult.OK) return;
-        var snap = _openSnap;
-        var what = filter.Length == 0 ? "увесь знімок" : $"«{filter}»";
+        var what = (filter.Length == 0 ? "увесь знімок" : $"«{filter}»") + $" з версії {when}";
         RunOp("Відновлення", (p, ct) =>
         {
             var r = _s.Restore(snap, d.SelectedPath, filter, ExistingFileMode.Skip, p, ct);
@@ -658,6 +820,9 @@ internal sealed class MainForm : Form
         _details.Visible = _current.Visible = true;
         _phase.Text = title + "…";
         AppendLog($"──── {title} ────");
+        _clock.Restart();
+        _readRate = new();
+        _upRate = new();
         _timer.Start();
         var p = _progress;
         var ct = _cts.Token;
@@ -704,11 +869,25 @@ internal sealed class MainForm : Form
         while (p.Log.TryDequeue(out var line)) AppendLog(line);
         if (_busy) _phase.Text = p.Phase;
         long total = Math.Max(1, Interlocked.Read(ref p.BytesTotal));
-        _bar.Value = (int)Math.Clamp(Interlocked.Read(ref p.BytesDone) * 1000 / total, 0, 1000);
+        long done = Interlocked.Read(ref p.BytesDone), uploaded = Interlocked.Read(ref p.BytesUploaded);
+        _bar.Value = (int)Math.Clamp(done * 1000 / total, 0, 1000);
         _details.Text = $"Файлів {Interlocked.Read(ref p.FilesDone):N0} з {Interlocked.Read(ref p.FilesTotal):N0}   •   " +
-                        $"{Format.Bytes(Interlocked.Read(ref p.BytesDone))} з {Format.Bytes(Interlocked.Read(ref p.BytesTotal))}   •   " +
-                        $"нових {Format.Bytes(Interlocked.Read(ref p.BytesNew))}   •   записано {Format.Bytes(Interlocked.Read(ref p.BytesUploaded))}   •   " +
+                        $"{Format.Bytes(done)} з {Format.Bytes(Interlocked.Read(ref p.BytesTotal))}   •   " +
+                        $"нових {Format.Bytes(Interlocked.Read(ref p.BytesNew))}   •   записано {Format.Bytes(uploaded)}   •   " +
                         $"без змін {Interlocked.Read(ref p.FromCache):N0}   •   помилок {Interlocked.Read(ref p.Errors)}";
+        if (_busy)
+        {
+            // Швидкість за останні 20 с і оцінка залишку. Під час першого бекапу читання впирається у вивантаження,
+            // тож оцінка за швидкістю обробки чесно включає і час на хмару.
+            var sec = _clock.Elapsed.TotalSeconds;
+            _readRate.Add(sec, done);
+            _upRate.Add(sec, uploaded);
+            var parts = new List<string>();
+            if (_readRate.PerSecond > 0) parts.Add("обробка " + RateMeter.Speed(_readRate.PerSecond));
+            if (_upRate.PerSecond > 0) parts.Add("запис у сховище " + RateMeter.Speed(_upRate.PerSecond));
+            if (RateMeter.Eta(Interlocked.Read(ref p.BytesTotal) - done, _readRate.PerSecond) is { } eta) parts.Add("залишилось " + RateMeter.Human(eta));
+            if (parts.Count > 0) _details.Text += Environment.NewLine + string.Join("   •   ", parts);
+        }
         _details.ForeColor = Interlocked.Read(ref p.Errors) > 0 ? Ui.Bad : Ui.Muted;
         _current.Text = _busy ? p.CurrentFile : "";
     }
@@ -743,7 +922,7 @@ internal sealed class MainForm : Form
         _tree.Nodes.Clear();
         _tree.Nodes.Add("Завантаження…");
         Snapshot snap;
-        try { snap = await this.OffUi(() => Snapshot.Load(_s.Repo, name)); }
+        try { snap = await LoadSnap(name); }
         catch (Exception ex) when (ex is IOException or Core.Crypto.TamperedException or InvalidDataException)
         { _tree.Nodes.Clear(); Ui.Error(this, $"Знімок {name} не читається: {ex.Message}"); return; }
         if (_snapList.SelectedItems.Count == 0 || (string)_snapList.SelectedItems[0].Tag! != name) return;
@@ -789,6 +968,66 @@ internal sealed class MainForm : Form
             AddChildren(node.Nodes, (string)node.Tag!);
             _tree.EndUpdate();
         }
+    }
+
+    private async Task<Snapshot> LoadSnap(string name)
+    {
+        if (_snapCache.TryGetValue(name, out var s)) return s;
+        s = await this.OffUi(() => Snapshot.Load(_s.Repo, name));
+        _snapCache[name] = s;
+        return s;
+    }
+
+    /// <summary>Порівняти дві версії і, якщо людина вибрала файл, відновити його з попередньої.</summary>
+    private async Task ShowDiff(string olderName, string newerName)
+    {
+        Snapshot older, newer;
+        var was = Cursor;
+        Cursor = Cursors.WaitCursor;
+        try { older = await LoadSnap(olderName); newer = await LoadSnap(newerName); }
+        catch (Exception ex) when (ex is IOException or Core.Crypto.TamperedException or InvalidDataException)
+        { Ui.Error(this, "Версія не читається: " + ex.Message); return; }
+        finally { Cursor = was; }
+        using var f = new DiffForm(older, newer);
+        if (f.ShowDialog(this) == DialogResult.OK && f.RestorePath is { } path) StartRestore(f.Older, path);
+    }
+
+    private async Task ShowSelectedDiff()
+    {
+        if (_snapList.SelectedItems.Count == 0) { Ui.Error(this, "Оберіть версію ліворуч — її буде порівняно з попередньою."); return; }
+        var name = (string)_snapList.SelectedItems[0].Tag!;
+        List<string> names;
+        try { names = Snapshot.List(_s.Repo); }
+        catch (IOException ex) { Ui.Error(this, "Сховище недоступне: " + ex.Message); return; }
+        var i = names.IndexOf(name);
+        if (i <= 0) { Ui.Error(this, "Це найстаріша версія — порівнювати нема з чим."); return; }
+        await ShowDiff(names[i - 1], name);
+    }
+
+    private async Task ShowGuardDiff()
+    {
+        if (_s.ActiveGuard is not { } g) return;
+        await ShowDiff(g.Previous, g.Snapshot);
+    }
+
+    private async Task SearchAllVersions()
+    {
+        List<Snapshot> all;
+        var was = Cursor;
+        Cursor = Cursors.WaitCursor;
+        _phase.Text = "Читаю всі версії для пошуку…";
+        try
+        {
+            var names = await this.OffUi(() => Snapshot.List(_s.Repo));
+            all = [];
+            foreach (var n in names) all.Add(await LoadSnap(n));
+        }
+        catch (Exception ex) when (ex is IOException or Core.Crypto.TamperedException or InvalidDataException)
+        { Ui.Error(this, "Не вдалося прочитати версії: " + ex.Message); return; }
+        finally { Cursor = was; if (!_busy) _phase.Text = "Готовий до роботи"; }
+        if (all.Count == 0) { Ui.Error(this, "У сховищі ще немає версій."); return; }
+        using var f = new SearchForm(all, _search.Text);
+        if (f.ShowDialog(this) == DialogResult.OK && f.Selected is { } sel) StartRestore(sel.Snap, sel.Path);
     }
 
     private void ShowSnapErrors()

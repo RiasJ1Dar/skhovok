@@ -27,6 +27,14 @@ public sealed class LocalState
     /// </summary>
     public Dictionary<string, DateTime> LastBackupOkUtc { get; set; } = [];
     public DateTime? LastBackupOk() => LastBackupOkUtc.TryGetValue(RepoPath, out var t) ? t : null;
+    /// <summary>Непідтверджені підозри на шифрувальник (ключ — RepoId). Поки є запис, старі версії не видаляються.</summary>
+    public Dictionary<string, GuardAlert> GuardAlerts { get; set; } = [];
+    /// <summary>Коли востаннє чистка перепаковувала пакети (ключ — RepoId).</summary>
+    public Dictionary<string, DateTime> LastRepackUtc { get; set; } = [];
+    /// <summary>Коли востаннє оновлено другу копію (ключ — RepoId).</summary>
+    public Dictionary<string, DateTime> LastMirrorUtc { get; set; } = [];
+    /// <summary>Коли востаннє показано сповіщення кожного виду — щоб не сипати ними кожні 2 години.</summary>
+    public Dictionary<string, DateTime> LastNotifyUtc { get; set; } = [];
 
     /// <summary>SKHOVOK_HOME — для перевірок: ізольований стан, справжні налаштування користувача не зачіпаються.</summary>
     public static readonly string Dir = Environment.GetEnvironmentVariable("SKHOVOK_HOME") is { Length: > 0 } home
@@ -88,6 +96,16 @@ public sealed class LocalState
     }
 
     public static string CachePath(string repoId) => Path.Combine(Dir, repoId, "files.cache");
+}
+
+/// <summary>Підозра на шифрувальник: яка версія, від якої порівнювали і що змінилось.</summary>
+public sealed class GuardAlert
+{
+    public DateTime TimeUtc { get; set; }
+    public string Snapshot { get; set; } = "";
+    public string Previous { get; set; } = "";
+    public string Summary { get; set; } = "";
+    public List<string> Examples { get; set; } = [];
 }
 
 /// <summary>Журнал у %LOCALAPPDATA%\Skhovok\logs\РРРР-ММ.log — щоб помилки автоматичних запусків не губились.</summary>
@@ -212,6 +230,38 @@ public sealed class Session : IDisposable
         Log.Write($"{kind}: {(ok ? "OK" : "ПОМИЛКА")} — {summary}");
     }
 
+    string Id => Repo.Config.RepoId;
+
+    /// <summary>Непідтверджена підозра на шифрувальник для цього сховища (null — усе спокійно).</summary>
+    public GuardAlert? ActiveGuard => Local.GuardAlerts.TryGetValue(Id, out var a) ? a : null;
+
+    /// <summary>Висновок сторожа за останній бекап цієї сесії.</summary>
+    public GuardReport? LastGuard { get; private set; }
+
+    /// <summary>Людина переглянула зміни і підтвердила, що це її робота: чистка знову дозволена.</summary>
+    public void AcknowledgeGuard()
+    {
+        if (Local.GuardAlerts.Remove(Id, out var a))
+        {
+            Local.Save();
+            Log.Write($"Підозру на шифрувальник знято вручну (версія {a.Snapshot}: {a.Summary}).");
+        }
+    }
+
+    Snapshot? LoadLatestSnapshot(BackupProgress p)
+    {
+        try
+        {
+            var last = Snapshot.List(Repo).LastOrDefault();
+            return last is null ? null : Snapshot.Load(Repo, last);
+        }
+        catch (Exception ex) when (ex is IOException or Core.Crypto.TamperedException or InvalidDataException)
+        {
+            p.Info("Попередня версія не читається — порівняння змін пропущено: " + ex.Message);
+            return null;
+        }
+    }
+
     public Snapshot Backup(BackupProgress p, CancellationToken ct, bool scheduled = false)
     {
         return Exclusive("Бекап", () =>
@@ -219,7 +269,8 @@ public sealed class Session : IDisposable
             try
             {
                 Repo.ReloadIndex(); // інший ПК міг дописати своє
-                var cache = FileCache.Load(LocalState.CachePath(Repo.Config.RepoId));
+                var previous = LoadLatestSnapshot(p);
+                var cache = FileCache.Load(LocalState.CachePath(Id));
                 var verify = scheduled && Settings.Schedule.VerifyHashes;
                 var snap = new BackupEngine(Repo, cache, p) { VerifyHashes = verify }.Run(Settings.Sources, Settings.Threads, ct);
                 Local.LastBackupOkUtc[Local.RepoPath] = snap.TimeUtc; // знімок є — прострочки немає (помилки окремих файлів — у журналі)
@@ -230,11 +281,37 @@ public sealed class Session : IDisposable
                 Repo.Checksums.Flush(); // налаштування і копія програми — теж у SHA256SUMS
                 var summary = $"знімок {snap.Name}: файлів {snap.FileCount:N0}, нових {Format.Bytes(snap.NewBytes)}, помилок {snap.Errors.Count}";
                 if (verify) summary += $"; хеші звірено, змінено без зміни дати: {Interlocked.Read(ref p.SilentChanges):N0}";
+
+                // Сторож: масова зміна файлів за один раз — тривога і заборона чистки до перевірки людиною.
+                var guard = ChangeGuard.Evaluate(previous, snap, Settings.Guard);
+                LastGuard = guard;
+                if (previous is not null) p.Info("Зміни: " + guard.Summary + ".");
+                if (guard.Suspicious)
+                {
+                    Local.GuardAlerts[Id] = new GuardAlert
+                    {
+                        TimeUtc = snap.TimeUtc, Snapshot = snap.Name, Previous = previous!.Name, Summary = guard.Summary, Examples = guard.Examples.ToList(),
+                    };
+                    Local.Save();
+                    p.Info("УВАГА: підозріло багато змін за один раз — можлива робота шифрувальника. Старі версії не видалятимуться, доки ви не перевірите файли.");
+                    Log.Write("ПІДОЗРА НА ШИФРУВАЛЬНИК: " + guard.Summary);
+                    foreach (var e in guard.Examples) Log.Write("   " + e);
+                    summary += "; ПІДОЗРІЛО БАГАТО ЗМІН — чистку призупинено";
+                }
                 var ok = snap.IsComplete;
                 if (scheduled)
                 {
-                    var pr = new PruneEngine(Repo, p).Run(Settings.Retention, allowRepack: false, ct: ct);
-                    p.Info($"Автоматична чистка: видалено знімків {pr.SnapshotsRemoved}, пакетів {pr.PacksRemoved}.");
+                    if (ActiveGuard is not null)
+                        p.Info("Автоматичну чистку пропущено: є непідтверджена підозра на шифрувальник (вкладка «Огляд»).");
+                    else
+                    {
+                        // Раз на RepackDays — ще й перепаковка: інакше видалені версії майже не звільняють місця.
+                        var repack = Settings.Schedule.RepackDue(Local.LastRepackUtc.TryGetValue(Id, out var lr) ? lr : null, DateTime.UtcNow);
+                        var pr = new PruneEngine(Repo, p).Run(Settings.Retention, allowRepack: repack, ct: ct);
+                        if (repack) MarkRepack();
+                        p.Info($"Автоматична чистка: видалено знімків {pr.SnapshotsRemoved}, пакетів {pr.PacksRemoved}" +
+                               (repack ? $", перепаковано {pr.PacksRepacked}, звільнено {Format.Bytes(pr.BytesFreed)}." : "."));
+                    }
                     // Після кожного бекапу за розкладом — швидка перевірка: чи все записане справді лежить у сховищі.
                     // Раз на Schedule.FullCheckDays днів — повна: SHA-256 кожного файлу і розшифровка кожного блоку.
                     var full = Settings.Schedule.FullCheckDue(Local.LastFullCheck(Repo.Config.RepoId), DateTime.UtcNow);
@@ -244,6 +321,20 @@ public sealed class Session : IDisposable
                     summary += chk.Ok ? $"; {what} OK" : $"; {what.ToUpperInvariant()}: проблем {chk.Problems.Count}";
                     foreach (var pr2 in chk.Problems.Take(50)) Log.Write("   перевірка: " + pr2);
                     ok &= chk.Ok;
+                }
+                if (Settings.Mirror.Enabled)
+                {
+                    try
+                    {
+                        var m = MirrorCore(p, ct);
+                        summary += m is null ? "; друга копія: носій не під'єднано, пропущено" : $"; друга копія оновлена ({m.Copied:N0} файлів)";
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+                    {
+                        p.Info("ПОМИЛКА другої копії: " + ex.Message);
+                        summary += "; ДРУГА КОПІЯ НЕ ОНОВЛЕНА: " + ex.Message;
+                        ok = false;
+                    }
                 }
                 Remember(scheduled ? "Бекап за розкладом" : "Бекап", ok, summary);
                 foreach (var e in snap.Errors.Take(200)) Log.Write($"   помилка: {e.Path}: {e.Message}");
@@ -288,9 +379,61 @@ public sealed class Session : IDisposable
     public PruneResult Prune(BackupProgress p, CancellationToken ct) =>
         Exclusive("Чистка", () =>
         {
+            if (ActiveGuard is { } g)
+                throw new InvalidOperationException($"Чистку заборонено: є непідтверджена підозра на шифрувальник ({g.Summary}). " +
+                    "Старі версії можуть бути єдиними неушкодженими. На «Огляді» перегляньте зміни і, якщо вони ваші, зніміть тривогу.");
             var r = new PruneEngine(Repo, p).Run(Settings.Retention, ct: ct);
+            MarkRepack();
             Remember("Чистка", true, $"видалено знімків {r.SnapshotsRemoved}, пакетів {r.PacksRemoved}, перепаковано {r.PacksRepacked}, звільнено {Format.Bytes(r.BytesFreed)}");
             return r;
+        });
+
+    void MarkRepack()
+    {
+        Local.LastRepackUtc[Id] = DateTime.UtcNow;
+        Local.Save();
+    }
+
+    public DateTime? LastMirror => Local.LastMirrorUtc.TryGetValue(Id, out var t) ? t : null;
+
+    /// <summary>Чи під'єднано носій другої копії (диск, флешка, мережева тека).</summary>
+    public static bool MirrorReachable(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        try { var root = Path.GetPathRoot(Path.GetFullPath(path)); return !string.IsNullOrEmpty(root) && Directory.Exists(root); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or IOException) { return false; }
+    }
+
+    /// <summary>Оновити другу копію. null — носій не під'єднано (не помилка: флешку могли вийняти).</summary>
+    MirrorResult? MirrorCore(BackupProgress p, CancellationToken ct)
+    {
+        var path = Settings.Mirror.Path;
+        if (string.IsNullOrWhiteSpace(path)) throw new InvalidOperationException("Не вказано теку для другої копії.");
+        if (!MirrorReachable(path)) { p.Info($"Друга копія: носій {Path.GetPathRoot(path)} не під'єднано — пропущено."); return null; }
+        var full = Path.GetFullPath(path).TrimEnd('\\');
+        if (!StorageLocation.IsDrive(Local.RepoPath) && string.Equals(full, Path.GetFullPath(Local.RepoPath).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Друга копія не може лежати в тій самій теці, що й сховище.");
+        // Поки є підозра на шифрувальник, із копії нічого не видаляємо.
+        var r = RepoMirror.Sync(Repo.Checksums, new FolderStorage(full), p, allowDelete: ActiveGuard is null, ct);
+        Local.LastMirrorUtc[Id] = DateTime.UtcNow;
+        Local.Save();
+        return r;
+    }
+
+    public MirrorResult? Mirror(BackupProgress p, CancellationToken ct) =>
+        Exclusive("Друга копія", () =>
+        {
+            try
+            {
+                Repo.ReloadIndex();
+                var r = MirrorCore(p, ct);
+                Remember("Друга копія", r is not null, r is null
+                    ? $"носій {Path.GetPathRoot(Settings.Mirror.Path)} не під'єднано"
+                    : $"{Settings.Mirror.Path}: скопійовано {r.Copied:N0} файлів ({Format.Bytes(r.BytesCopied)}), видалено застарілих {r.Deleted:N0}");
+                return r;
+            }
+            catch (OperationCanceledException) { Remember("Друга копія", false, "скасовано"); throw; }
+            catch (Exception ex) { Remember("Друга копія", false, ex.Message); throw; }
         });
 
     public void Dispose()

@@ -103,8 +103,39 @@ public sealed class ScheduleSetting
     public int FullCheckDays { get; set; } = 7;
 
     /// <summary>Чи пора робити повну перевірку. Запас 2 год — щоб щотижневий запуск о ту саму годину не з'їжджав на день.</summary>
-    public bool FullCheckDue(DateTime? lastFullUtc, DateTime nowUtc) =>
-        FullCheckDays > 0 && (lastFullUtc is not { } last || nowUtc - last >= TimeSpan.FromDays(FullCheckDays) - TimeSpan.FromHours(2));
+    public bool FullCheckDue(DateTime? lastFullUtc, DateTime nowUtc) => Due(FullCheckDays, lastFullUtc, nowUtc);
+
+    /// <summary>
+    /// Раз на скільки днів автоматична чистка ще й перепаковує напівпорожні пакети (0 — ніколи).
+    /// Перепаковка завантажує ці пакети — тому не щоразу, а рідко; без неї місце звільняється лише частково.
+    /// </summary>
+    public int RepackDays { get; set; } = 30;
+
+    public bool RepackDue(DateTime? lastUtc, DateTime nowUtc) => Due(RepackDays, lastUtc, nowUtc);
+
+    /// <summary>Сповіщення Windows: бекап за розкладом не вдався, знайшов проблеми або підозрілі зміни.</summary>
+    public bool Notify { get; set; } = true;
+
+    static bool Due(int days, DateTime? lastUtc, DateTime nowUtc) =>
+        days > 0 && (lastUtc is not { } last || nowUtc - last >= TimeSpan.FromDays(days) - TimeSpan.FromHours(2));
+}
+
+/// <summary>Сторож від шифрувальників: поріг масових змін за один бекап.</summary>
+public sealed class GuardSetting
+{
+    public bool Enabled { get; set; } = true;
+    /// <summary>Тривога, якщо змінено або видалено стільки відсотків файлів попередньої версії.</summary>
+    public int ThresholdPercent { get; set; } = 30;
+    /// <summary>На кількох файлах відсотки нічого не значать: менше цього — не тривожимось.</summary>
+    public int MinFiles { get; set; } = 50;
+}
+
+/// <summary>Друга копія сховища на іншому носії (правило 3-2-1): та сама зашифрована копія, той самий пароль.</summary>
+public sealed class MirrorSetting
+{
+    public bool Enabled { get; set; }
+    /// <summary>Тека на іншому носії (зовнішній диск, флешка, мережева тека).</summary>
+    public string Path { get; set; } = "";
 }
 
 /// <summary>Налаштування програми. Копія (без локальних шляхів до сховища) зберігається зашифрованою в самому сховищі.</summary>
@@ -113,6 +144,9 @@ public sealed class AppSettings
     public List<SourceSetting> Sources { get; set; } = [];
     public RetentionPolicy Retention { get; set; } = new();
     public ScheduleSetting Schedule { get; set; } = new();
+    public GuardSetting Guard { get; set; } = new();
+    /// <summary>Шлях — локальний для цього ПК; у копії налаштувань у сховищі він теж є, але на іншому ПК просто не знайдеться.</summary>
+    public MirrorSetting Mirror { get; set; } = new();
     /// <summary>0 — за кількістю ядер.</summary>
     public int Threads { get; set; }
 

@@ -9,6 +9,7 @@ var checks = CryptoChecks.All()
     .Concat(RepoChecks.All())
     .Concat(PackChecks.All())
     .Concat(ScheduleChecks.All())
+    .Concat(GuardChecks.All())
     .Concat(GDriveChecks.All())
     .Where(c => only is null || c.Name.Contains(only, StringComparison.OrdinalIgnoreCase))
     .ToList();
