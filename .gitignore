@@ -1,0 +1,10 @@
+bin/
+obj/
+publish/
+dist/
+.vs/
+*.user
+*.suo
+# Локальні налаштування (які теки зберігати тощо) — не для репозиторію
+*.local.json
+default-sources.json

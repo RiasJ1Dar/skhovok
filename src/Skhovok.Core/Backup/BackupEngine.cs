@@ -1,0 +1,240 @@
+using System.Collections.Concurrent;
+using Skhovok.Core.Crypto;
+using Skhovok.Core.Repo;
+using Skhovok.Core.Settings;
+
+namespace Skhovok.Core.Backup;
+
+/// <summary>Лічильники прогресу. UI опитує їх таймером — без потоку подій з робочих потоків.</summary>
+public sealed class BackupProgress
+{
+    public long FilesTotal, FilesDone, BytesTotal, BytesDone, BytesNew, BytesUploaded, Errors, FromCache;
+    public volatile string Phase = "";
+    public volatile string CurrentFile = "";
+    public readonly ConcurrentQueue<string> Log = new();
+    public void Info(string message) => Log.Enqueue($"{DateTime.Now:HH:mm:ss}  {message}");
+}
+
+/// <summary>
+/// Бекап: обхід тек → для кожного файлу блоки (нові шифруються і пакуються) → індекс → знімок.
+/// Порядок запису гарантує цілісність: знімок записується останнім і посилається лише на вже записані пакети.
+/// Перерваний бекап лишає пакети без знімка — вони не шкодять і прибираються чисткою.
+/// </summary>
+public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgress progress)
+{
+    private sealed record Item(SourceSetting Source, string FullPath, string RelPath, bool IsDir, long Size, DateTime Modified, DateTime Created, FileAttributes Attrs);
+
+    public Snapshot Run(IReadOnlyList<SourceSetting> sources, int threads = 0, CancellationToken ct = default)
+    {
+        var started = DateTime.UtcNow;
+        if (cache.ResetReason is not null) progress.Info(cache.ResetReason);
+
+        progress.Phase = "Пошук файлів";
+        var errors = new ConcurrentBag<SnapshotError>();
+        var items = new List<Item>();
+        var snapshotSources = new List<SnapshotSource>();
+        foreach (var src in sources.Where(s => s.Enabled))
+        {
+            ct.ThrowIfCancellationRequested();
+            snapshotSources.Add(new SnapshotSource(src.Name, src.Path));
+            if (!Directory.Exists(src.Path))
+            {
+                errors.Add(new SnapshotError(src.Name, $"Тека джерела не знайдена: {src.Path}"));
+                progress.Info($"ПОМИЛКА: тека «{src.Name}» не знайдена: {src.Path}");
+                continue;
+            }
+            Walk(src, items, errors, ct);
+        }
+        progress.FilesTotal = items.Count(i => !i.IsDir);
+        progress.BytesTotal = items.Where(i => !i.IsDir).Sum(i => i.Size);
+        progress.Info($"Знайдено {progress.FilesTotal:N0} файлів, {Format.Bytes(progress.BytesTotal)}.");
+
+        progress.Phase = "Шифрування і запис";
+        var writer = new PackWriter(repo);
+        writer.PackUploaded += n => { Interlocked.Add(ref progress.BytesUploaded, n); progress.Info($"Записано пакет {Format.Bytes(n)}."); };
+        var entries = new ConcurrentBag<SnapshotEntry>();
+        var seen = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var d in items.Where(i => i.IsDir))
+            entries.Add(new SnapshotEntry { Type = EntryType.Directory, Path = d.RelPath, ModifiedUtc = d.Modified, CreatedUtc = d.Created, Attributes = d.Attrs });
+
+        bool cancelled = false;
+        try
+        {
+            Parallel.ForEach(
+                items.Where(i => !i.IsDir).OrderByDescending(i => i.Size), // великі спершу — рівніше завантаження потоків
+                new ParallelOptions { MaxDegreeOfParallelism = threads > 0 ? threads : Environment.ProcessorCount, CancellationToken = ct },
+                item =>
+                {
+                    progress.CurrentFile = item.FullPath;
+                    try
+                    {
+                        entries.Add(BackupFile(item, writer));
+                        seen[item.FullPath] = 0;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FileChangedException)
+                    {
+                        errors.Add(new SnapshotError(item.RelPath, ex.Message));
+                        Interlocked.Increment(ref progress.Errors);
+                        progress.Info($"ПОМИЛКА: {item.RelPath}: {ex.Message}");
+                    }
+                    Interlocked.Increment(ref progress.FilesDone);
+                });
+        }
+        catch (OperationCanceledException)
+        {
+            cancelled = true;
+        }
+
+        // Навіть при скасуванні записуємо індекс уже залитих пакетів — щоб наступний запуск їх не повторював.
+        progress.Phase = "Запис індексу";
+        var written = writer.Finish();
+        if (written.Count > 0)
+        {
+            IndexFile.Write(repo, written);
+            foreach (var (id, loc) in written) repo.Index[id] = loc;
+        }
+        if (cancelled)
+        {
+            progress.Info("Скасовано. Залите збережено в індексі, знімок НЕ створено.");
+            cache.Save();
+            throw new OperationCanceledException(ct);
+        }
+
+        progress.Phase = "Запис знімка";
+        var snap = new Snapshot
+        {
+            Name = RepoPaths.NewTimedName(started),
+            TimeUtc = started,
+            Host = Environment.MachineName,
+            User = Environment.UserName,
+            ProgramVersion = typeof(BackupEngine).Assembly.GetName().Version?.ToString() ?? "",
+            Sources = snapshotSources,
+            Entries = entries.OrderBy(e => e.Path, StringComparer.Ordinal).ToList(),
+            Errors = errors.OrderBy(e => e.Path, StringComparer.Ordinal).ToList(),
+            TotalBytes = progress.BytesTotal,
+            NewBytes = Interlocked.Read(ref progress.BytesNew),
+            UploadedBytes = Interlocked.Read(ref progress.BytesUploaded),
+        };
+        snap.Save(repo);
+        cache.RetainOnly(seen.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase));
+        cache.Save();
+        progress.Phase = snap.IsComplete ? "Готово" : "Готово з помилками";
+        progress.Info($"Знімок {snap.Name}: {snap.FileCount:N0} файлів, нових даних {Format.Bytes(snap.NewBytes)}, записано {Format.Bytes(snap.UploadedBytes)}, помилок {snap.Errors.Count}.");
+        return snap;
+    }
+
+    private void Walk(SourceSetting src, List<Item> items, ConcurrentBag<SnapshotError> errors, CancellationToken ct)
+    {
+        var excl = Exclusions.For(src);
+        var root = new DirectoryInfo(src.Path);
+        var stack = new Stack<(DirectoryInfo Dir, string Rel)>();
+        stack.Push((root, src.Name));
+        items.Add(new Item(src, root.FullName, src.Name, true, 0, root.LastWriteTimeUtc, root.CreationTimeUtc, root.Attributes));
+        var opts = new EnumerationOptions { RecurseSubdirectories = false, IgnoreInaccessible = false, AttributesToSkip = 0, ReturnSpecialDirectories = false };
+        while (stack.Count > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (dir, rel) = stack.Pop();
+            FileSystemInfo[] children;
+            try { children = dir.GetFileSystemInfos("*", opts); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                errors.Add(new SnapshotError(rel, "Не вдалося прочитати теку: " + ex.Message));
+                Interlocked.Increment(ref progress.Errors);
+                continue;
+            }
+            foreach (var fi in children)
+            {
+                var childRel = rel + "/" + fi.Name;
+                var relInSource = childRel[(src.Name.Length + 1)..];
+                if (excl.IsExcluded(relInSource, fi.Name)) continue;
+                // Посилання (junction, symlink) не відкриваємо: інакше можна піти по колу або в чужу теку.
+                if (fi.Attributes.HasFlag(FileAttributes.ReparsePoint)) { progress.Info($"Пропущено посилання: {childRel}"); continue; }
+                if (fi is DirectoryInfo di)
+                {
+                    items.Add(new Item(src, di.FullName, childRel, true, 0, di.LastWriteTimeUtc, di.CreationTimeUtc, di.Attributes));
+                    stack.Push((di, childRel));
+                }
+                else if (fi is FileInfo f)
+                {
+                    items.Add(new Item(src, f.FullName, childRel, false, f.Length, f.LastWriteTimeUtc, f.CreationTimeUtc, f.Attributes));
+                }
+            }
+        }
+    }
+
+    private SnapshotEntry BackupFile(Item item, PackWriter writer)
+    {
+        // Незмінений файл, усі блоки якого вже в сховищі — не читаємо.
+        if (cache.TryGet(item.FullPath, item.Size, item.Modified.Ticks, out var cached) && cached.Chunks.All(writer.Contains))
+        {
+            Interlocked.Add(ref progress.BytesDone, item.Size);
+            Interlocked.Increment(ref progress.FromCache);
+            return Entry(item, cached.Kupyna512, cached.Chunks);
+        }
+
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                var (hash, chunks, size, modified) = ReadAndStore(item, writer);
+                cache.Set(item.FullPath, new FileCache.Entry(size, modified.Ticks, hash, chunks));
+                return Entry(item with { Size = size, Modified = modified }, hash, chunks);
+            }
+            catch (FileChangedException) when (attempt < 3)
+            {
+                progress.Info($"Файл змінювався під час читання, повтор {attempt + 1}/3: {item.RelPath}");
+            }
+        }
+    }
+
+    private (byte[] Hash, ChunkId[] Chunks, long Size, DateTime Modified) ReadAndStore(Item item, PackWriter writer)
+    {
+        var info = new FileInfo(item.FullPath);
+        long lenBefore = info.Length;
+        var modBefore = info.LastWriteTimeUtc;
+        var kupyna = new IncrementalKupyna(512);
+        var chunks = new List<ChunkId>();
+        long read = 0;
+        // ReadWrite|Delete — щоб читати і файли, відкриті іншими програмами (журнали, бази SQLite).
+        using (var fs = new FileStream(item.FullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 20, FileOptions.SequentialScan))
+        {
+            foreach (var chunk in repo.Chunker.Split(fs, span => kupyna.Update(span)))
+            {
+                var id = repo.ComputeChunkId(chunk.Span);
+                if (writer.Add(id, chunk.Span)) Interlocked.Add(ref progress.BytesNew, chunk.Length);
+                chunks.Add(id);
+                read += chunk.Length;
+                Interlocked.Add(ref progress.BytesDone, chunk.Length);
+            }
+        }
+        info.Refresh();
+        if (info.Length != lenBefore || info.LastWriteTimeUtc != modBefore || read != lenBefore)
+        {
+            Interlocked.Add(ref progress.BytesDone, -read);
+            throw new FileChangedException($"Файл змінювався під час читання: {item.RelPath}");
+        }
+        return (kupyna.Final(), chunks.ToArray(), lenBefore, modBefore);
+    }
+
+    private static SnapshotEntry Entry(Item i, byte[] hash, ChunkId[] chunks) => new()
+    {
+        Type = EntryType.File, Path = i.RelPath, Size = i.Size, ModifiedUtc = i.Modified, CreatedUtc = i.Created,
+        Attributes = i.Attrs, Kupyna512 = hash, Chunks = chunks,
+    };
+}
+
+public sealed class FileChangedException(string message) : IOException(message);
+
+public static class Format
+{
+    public static string Bytes(long b)
+    {
+        string[] u = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
+        double v = b;
+        int i = 0;
+        while (Math.Abs(v) >= 1024 && i < u.Length - 1) { v /= 1024; i++; }
+        return i == 0 ? $"{b} Б" : $"{v:0.##} {u[i]}";
+    }
+}

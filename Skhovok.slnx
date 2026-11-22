@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Skhovok.App/Skhovok.App.csproj" />
+    <Project Path="src/Skhovok.Core/Skhovok.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Skhovok.Checks/Skhovok.Checks.csproj" />
+  </Folder>
+</Solution>
