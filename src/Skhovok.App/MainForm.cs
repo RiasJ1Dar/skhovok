@@ -3,6 +3,7 @@ using Skhovok.Core.Backup;
 using Skhovok.Core.Repo;
 using Skhovok.Core.Restore;
 using Skhovok.Core.Settings;
+using Skhovok.Core.Storage;
 
 namespace Skhovok.App;
 
@@ -35,11 +36,12 @@ internal sealed class MainForm : Form
     private readonly List<Control> _lockWhileBusy = [];
 
     // огляд
-    private readonly Label _repoLabel = Ui.Text("");
-    private readonly Label _lastRun = Ui.Text("", 10.5f, FontStyle.Bold);
-    private readonly Label _versions = Ui.Text("");
-    private readonly Label _schedule = Ui.Text("");
+    private readonly StatusCard _status = new();
+    private readonly Label _factStorage = Fact(), _factVersions = Fact(), _factSources = Fact(), _factSchedule = Fact(), _factCheck = Fact(), _factLast = Fact();
     private readonly Label _gdriveHint = Ui.Text("", color: Ui.Muted);
+    private readonly Button _goSchedule = Ui.Secondary("Налаштувати розклад…");
+
+    static Label Fact() { var l = Ui.Text(""); l.MaximumSize = new Size(640, 0); return l; }
 
     // журнал
     private readonly TextBox _log = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Dock = DockStyle.Fill, Font = new Font("Consolas", 9f), BackColor = Color.White };
@@ -64,7 +66,7 @@ internal sealed class MainForm : Form
     private readonly ComboBox _schedDay = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130, Margin = new Padding(0, 4, 6, 0) };
     private readonly CheckBox _verifyHashes = new()
     {
-        Text = "Звіряти хеші всіх файлів (перечитувати й ті, у яких не змінилась дата) — довше, зате ловить будь-яку зміну",
+        Text = "Звіряти хеші всіх файлів, а не лише змінених за датою (довше, зате ловить будь-яку зміну)",
         AutoSize = true,
     };
     private static readonly (DayOfWeek? Day, string Title)[] ScheduleDays =
@@ -95,9 +97,7 @@ internal sealed class MainForm : Form
         var hashPage = new TabPage("Перевірка хешу") { BackColor = Color.White };
         hashPage.Controls.Add(new HashPanel(_s));
         _tabs.TabPages.Add(hashPage);
-        var logPage = new TabPage("Журнал");
-        logPage.Controls.Add(_log);
-        _tabs.TabPages.Add(logPage);
+        _tabs.TabPages.Add(BuildLog());
 
         Controls.Add(_tabs);
         Controls.Add(BuildProgressPanel());
@@ -106,9 +106,11 @@ internal sealed class MainForm : Form
         FormClosing += OnClosing;
         Shown += (_, _) =>
         {
+            LoadLogTail();
             try
             {
-                if (Scheduler.IsOutdated())
+                // У режимі знімків GUI (SKHOVOK_HOME) справжню задачу Windows не чіпаємо.
+                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SKHOVOK_HOME")) && Scheduler.IsOutdated())
                 {
                     Scheduler.Enable(_s.Settings.Schedule.At);
                     Log.Write("Задачу розкладу оновлено до нового формату (прострочений бекап доганяється).");
@@ -120,6 +122,45 @@ internal sealed class MainForm : Form
     }
 
     // ───────────── панелі ─────────────
+
+    private TabPage BuildLog()
+    {
+        var page = new TabPage("Журнал");
+        var top = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Padding = new Padding(12, 8, 12, 4) };
+        top.Controls.Add(Ui.Text("Що робила програма: і в цьому вікні, і бекапи за розкладом без вікна. Повний журнал — помісячні файли на диску.", color: Ui.Muted));
+        var row = Ui.Row();
+        var reload = Ui.Secondary("Оновити");
+        reload.Click += (_, _) => { _log.Clear(); LoadLogTail(); };
+        var openFile = Ui.Secondary("Відкрити файл журналу");
+        openFile.Click += (_, _) =>
+        {
+            if (File.Exists(Log.CurrentFile)) Process.Start(new ProcessStartInfo(Log.CurrentFile) { UseShellExecute = true });
+            else Ui.Error(this, "За цей місяць записів ще немає.");
+        };
+        var folder = Ui.Secondary("Тека журналів");
+        folder.Click += (_, _) => { Directory.CreateDirectory(LocalState.LogDir); Process.Start("explorer.exe", LocalState.LogDir); };
+        row.Controls.AddRange([reload, openFile, folder]);
+        top.Controls.Add(row);
+        page.Controls.Add(_log);
+        page.Controls.Add(top);
+        return page;
+    }
+
+    /// <summary>Останні записи файлу журналу — щоб було видно й бекапи за розкладом, що йшли без вікна.</summary>
+    private void LoadLogTail()
+    {
+        try
+        {
+            var files = Directory.Exists(LocalState.LogDir)
+                ? Directory.GetFiles(LocalState.LogDir, "*.log").Order(StringComparer.Ordinal).TakeLast(2).ToList()
+                : [];
+            var lines = files.SelectMany(f => File.ReadAllLines(f)).TakeLast(300).ToList();
+            AppendLog(lines.Count == 0 ? "Журнал порожній: програма ще нічого не робила." : $"──── Останні записи журналу ({lines.Count}) ────");
+            foreach (var l in lines) AppendLog(l);
+            AppendLog("──── Далі — що відбувається в цьому вікні ────");
+        }
+        catch (IOException ex) { AppendLog("Журнал не читається: " + ex.Message); }
+    }
 
     private Control BuildProgressPanel()
     {
@@ -135,8 +176,10 @@ internal sealed class MainForm : Form
         _current.AutoSize = false;
         _current.Dock = DockStyle.Fill;
         _current.Height = 20;
+        _details.Visible = _current.Visible = false; // порожні рядки не займають місця, поки нічого не йде
         panel.Controls.Add(col, 0, 0);
         _cancel.Enabled = false;
+        _cancel.Visible = false; // видно лише під час операції
         _cancel.Click += (_, _) => { _cts?.Cancel(); _cancel.Enabled = false; _phase.Text = "Скасовую…"; };
         panel.Controls.Add(_cancel, 1, 0);
         return panel;
@@ -144,32 +187,70 @@ internal sealed class MainForm : Form
 
     private TabPage BuildOverview()
     {
-        var page = new TabPage("Огляд") { BackColor = Color.White };
+        var page = new TabPage("Огляд") { BackColor = Color.White, AutoScroll = true };
         var col = Ui.Column();
-        col.Controls.Add(Ui.Text("Сховок", 18f, FontStyle.Bold, Ui.Accent));
-        col.Controls.Add(Ui.Text("Каскад ДСТУ 7624 «Калина-512» → AES-256, автентичність HMAC-SHA512, цілісність файлів ДСТУ 7564 «Купина-512».", color: Ui.Muted));
-        col.Controls.Add(_repoLabel);
-        col.Controls.Add(_lastRun);
-        col.Controls.Add(_versions);
-        col.Controls.Add(_schedule);
-        col.Controls.Add(_gdriveHint);
+        col.Dock = DockStyle.Top;
+        col.Controls.Add(_status);
+
         var row = Ui.Row();
         var backup = Ui.Primary("Зробити бекап зараз");
         backup.Font = new Font("Segoe UI", 12f, FontStyle.Bold);
         backup.Click += (_, _) => StartBackup();
-        var open = Ui.Secondary("Відкрити теку сховища");
+        var quick = Ui.Secondary("Швидка перевірка");
+        quick.Click += (_, _) => RunOp("Швидка перевірка", (p, ct) => Summ(_s.Check(false, p, ct)));
+        var open = Ui.Secondary(StorageLocation.IsDrive(_s.Local.RepoPath) ? "Відкрити Google Drive" : "Відкрити теку сховища");
         open.Click += (_, _) =>
         {
             if (StorageLocation.IsDrive(_s.Local.RepoPath)) Process.Start(new ProcessStartInfo("https://drive.google.com/drive/my-drive") { UseShellExecute = true });
             else Process.Start("explorer.exe", _s.Local.RepoPath);
         };
-        row.Controls.Add(backup);
-        row.Controls.Add(open);
-        _lockWhileBusy.Add(backup);
+        _goSchedule.Click += (_, _) => _tabs.SelectedTab = _tabs.TabPages.Cast<TabPage>().First(t => t.Text == "Обслуговування");
+        row.Controls.AddRange([backup, quick, open, _goSchedule]);
+        _lockWhileBusy.AddRange([backup, quick]);
         col.Controls.Add(row);
+
+        // Факти: назва ліворуч, значення праворуч.
+        var facts = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Margin = new Padding(0, 14, 0, 6) };
+        facts.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 170));
+        facts.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        foreach (var (name, value) in new (string, Label)[]
+        {
+            ("Сховище", _factStorage), ("Останній бекап", _factLast), ("Версії", _factVersions),
+            ("Теки", _factSources), ("Розклад", _factSchedule), ("Перевірка", _factCheck),
+        })
+        {
+            facts.Controls.Add(Ui.Text(name, color: Ui.Muted));
+            facts.Controls.Add(value);
+        }
+        col.Controls.Add(facts);
+        col.Controls.Add(_gdriveHint);
+        col.Controls.Add(Ui.Text("Шифрування: ДСТУ 7624 «Калина-512» → AES-256, автентичність HMAC-SHA512, цілісність файлів ДСТУ 7564 «Купина-512». " +
+                                 "Без пароля чи ключа відновлення копії не прочитає ніхто, зокрема й Google.", 8.75f, color: Ui.Muted));
         page.Controls.Add(col);
         return page;
     }
+
+    /// <summary>«сьогодні о 21:05», «учора о 21:05», «18.11.2026 о 21:05 (4 дні тому)».</summary>
+    static string Human(DateTime local)
+    {
+        var days = (DateTime.Today - local.Date).Days;
+        var at = $"о {local:HH:mm}";
+        return days switch
+        {
+            0 => "сьогодні " + at,
+            1 => "учора " + at,
+            < 0 => $"{local:dd.MM.yyyy} {at}",
+            _ => $"{local:dd.MM.yyyy} {at} ({days} {(days % 10 == 1 && days % 100 != 11 ? "день" : days % 10 is >= 2 and <= 4 && (days % 100 < 12 || days % 100 > 14) ? "дні" : "днів")} тому)",
+        };
+    }
+
+    static string HumanNext(DateTime local) =>
+        (local.Date - DateTime.Today).Days switch
+        {
+            0 => $"сьогодні о {local:HH:mm}",
+            1 => $"завтра о {local:HH:mm}",
+            _ => $"{ScheduleSetting.DayName(local.DayOfWeek)}, {local:dd.MM} о {local:HH:mm}",
+        };
 
     private TabPage BuildSources()
     {
@@ -254,11 +335,11 @@ internal sealed class MainForm : Form
     private TabPage BuildVersions()
     {
         var page = new TabPage("Версії");
-        _snapList.Columns.Add("Дата", 150);
-        _snapList.Columns.Add("Файлів", 80, HorizontalAlignment.Right);
-        _snapList.Columns.Add("Обсяг", 90, HorizontalAlignment.Right);
-        _snapList.Columns.Add("Нового", 90, HorizontalAlignment.Right);
-        _snapList.Columns.Add("Стан", 110);
+        _snapList.Columns.Add("Дата", 140);
+        _snapList.Columns.Add("Файлів", 70, HorizontalAlignment.Right);
+        _snapList.Columns.Add("Обсяг", 85, HorizontalAlignment.Right);
+        _snapList.Columns.Add("Нового", 85, HorizontalAlignment.Right);
+        _snapList.Columns.Add("Стан", 95);
         _snapList.SelectedIndexChanged += async (_, _) => await OpenSelectedSnapshot();
         _tree.BeforeExpand += (_, e) => ExpandNode(e.Node!);
 
@@ -293,23 +374,34 @@ internal sealed class MainForm : Form
         var col = Ui.Column();
         col.Dock = DockStyle.Top; // з Fill сторінка не прокручується і нижні рядки обрізаються
 
-        col.Controls.Add(Ui.Text("Перевірка сховища", 12f, FontStyle.Bold));
-        col.Controls.Add(Ui.Text("Швидка — чи всі файли бекапу на місці (робиться сама після кожного бекапу за розкладом). " +
-                                 "Повна — завантажує з Google Drive кожен файл сховища і звіряє його SHA-256 із записаним у момент бекапу " +
-                                 "(файл SHA256SUMS у сховищі), а потім розшифровує кожен блок. Займає час і трафік, як усе сховище.", color: Ui.Muted));
-        var r1 = Ui.Row();
-        var quick = Ui.Secondary("Швидка перевірка");
-        quick.Click += (_, _) => RunOp("Швидка перевірка", (p, ct) => Summ(_s.Check(false, p, ct)));
-        var full = Ui.Secondary("Повна перевірка (хеші на Google Drive)");
-        full.Click += (_, _) => RunOp("Повна перевірка", (p, ct) => Summ(_s.Check(true, p, ct)));
-        var record = Ui.Secondary("Записати суми наявних файлів");
-        record.Click += (_, _) => RunOp("Запис сум", (p, ct) => $"Додано в SHA256SUMS/MD5SUMS файлів: {_s.RecordSums(p, ct):N0}.");
-        r1.Controls.AddRange([quick, full, record]);
-        col.Controls.Add(r1);
+        // ── Розклад — найважливіше, тому першим ──
+        col.Controls.Add(Ui.Text("Розклад", 12f, FontStyle.Bold));
+        col.Controls.Add(Ui.Text("Через Планувальник завдань Windows, від вашого користувача, без прав адміністратора. " +
+            "Пропущений бекап (ПК був вимкнений, не було мережі, збій) робиться при першій можливості: після входу в Windows або протягом 2 годин.", color: Ui.Muted));
+        _schedOn.Checked = Scheduler.IsEnabled();
+        _schedAt.Value = DateTime.Today.Add(_s.Settings.Schedule.At.ToTimeSpan());
+        _schedDay.Items.AddRange(ScheduleDays.Select(d => (object)d.Title).ToArray());
+        _schedDay.SelectedIndex = Math.Max(0, Array.FindIndex(ScheduleDays, d => d.Day == _s.Settings.Schedule.Day));
+        _verifyHashes.Checked = _s.Settings.Schedule.VerifyHashes;
+        var r4 = Ui.Row();
+        var applySched = Ui.Primary("Застосувати розклад");
+        applySched.Click += (_, _) => ApplySchedule();
+        r4.Controls.AddRange([_schedOn, _schedDay, Ui.Text("о"), _schedAt, applySched]);
+        col.Controls.Add(r4);
+        col.Controls.Add(_verifyHashes);
+        var r4b = Ui.Row();
+        _fullEvery.Value = Math.Clamp(_s.Settings.Schedule.FullCheckDays, 0, 90);
+        r4b.Controls.Add(Ui.Text("Повна перевірка сховища (із завантаженням) раз на"));
+        r4b.Controls.Add(_fullEvery);
+        r4b.Controls.Add(Ui.Text("днів (0 — ніколи)"));
+        col.Controls.Add(r4b);
+        col.Controls.Add(_schedStatus);
 
+        // ── Версії ──
         col.Controls.Add(Ui.Text("Скільки версій тримати", 12f, FontStyle.Bold));
         var ret = _s.Settings.Retention;
         _keepLast.Value = ret.KeepLast; _keepDaily.Value = ret.KeepDaily; _keepWeekly.Value = ret.KeepWeekly; _keepMonthly.Value = ret.KeepMonthly;
+        _threads.Value = Math.Clamp(_s.Settings.Threads, 0, 64);
         var r2 = Ui.Row();
         foreach (var (label, num) in new (string, NumericUpDown)[] { ("останніх:", _keepLast), ("щоденних:", _keepDaily), ("щотижневих:", _keepWeekly), ("щомісячних:", _keepMonthly) })
         {
@@ -317,41 +409,39 @@ internal sealed class MainForm : Form
             r2.Controls.Add(num);
         }
         col.Controls.Add(r2);
+        col.Controls.Add(_retentionText);
         var r3 = Ui.Row();
-        var saveRet = Ui.Secondary("Зберегти");
-        saveRet.Click += (_, _) => SaveMaintenanceSettings();
         var prune = Ui.Secondary("Почистити старі версії зараз");
         prune.Click += (_, _) =>
         {
             SaveMaintenanceSettings();
-            if (MessageBox.Show(this, "Видалити знімки поза політикою і дані, на які вони одні посилались? Це незворотно.", "Чистка", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK)
+            if (MessageBox.Show(this, $"{_s.Settings.Retention.Describe()}\n\nВидалити решту версій і дані, на які посилались лише вони? Це незворотно.", "Чистка", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK)
                 RunOp("Чистка", (p, ct) => { var r = _s.Prune(p, ct); return $"Видалено знімків {r.SnapshotsRemoved}, пакетів {r.PacksRemoved}, перепаковано {r.PacksRepacked}, звільнено {Format.Bytes(r.BytesFreed)}."; });
         };
-        r3.Controls.AddRange([saveRet, prune]);
+        r3.Controls.Add(prune);
+        r3.Controls.Add(Ui.Text("Після бекапу за розкладом чистка робиться сама; ця кнопка ще й перепаковує — звільняє більше місця.", color: Ui.Muted));
         col.Controls.Add(r3);
 
-        col.Controls.Add(Ui.Text("Розклад", 12f, FontStyle.Bold));
-        col.Controls.Add(Ui.Text("Через Планувальник завдань Windows, від вашого користувача, без прав адміністратора. " +
-            "Пропущений бекап (ПК був вимкнений, не було мережі, збій) робиться при першій можливості: після входу в Windows або протягом 2 годин. " +
-            "Після бекапу за розкладом старі версії чистяться автоматично за політикою вище.", color: Ui.Muted));
-        _schedOn.Checked = Scheduler.IsEnabled();
-        _schedAt.Value = DateTime.Today.Add(_s.Settings.Schedule.At.ToTimeSpan());
-        _schedDay.Items.AddRange(ScheduleDays.Select(d => (object)d.Title).ToArray());
-        _schedDay.SelectedIndex = Math.Max(0, Array.FindIndex(ScheduleDays, d => d.Day == _s.Settings.Schedule.Day));
-        _verifyHashes.Checked = _s.Settings.Schedule.VerifyHashes;
-        var r4 = Ui.Row();
-        var applySched = Ui.Secondary("Застосувати розклад");
-        applySched.Click += (_, _) => ApplySchedule();
-        r4.Controls.AddRange([_schedOn, _schedDay, Ui.Text("о"), _schedAt, applySched]);
-        col.Controls.Add(r4);
-        col.Controls.Add(_verifyHashes);
-        col.Controls.Add(Ui.Text(LastBackupStatus(), color: Ui.Muted));
-        var r4b = Ui.Row();
-        _fullEvery.Value = Math.Clamp(_s.Settings.Schedule.FullCheckDays, 0, 90);
-        r4b.Controls.Add(Ui.Text("Замість швидкої — повна перевірка (з завантаженням усього сховища) раз на днів (0 — ніколи):"));
-        r4b.Controls.Add(_fullEvery);
-        col.Controls.Add(r4b);
-        col.Controls.Add(Ui.Text(FullCheckStatus(), color: Ui.Muted));
+        // ── Перевірка ──
+        col.Controls.Add(Ui.Text("Перевірка сховища", 12f, FontStyle.Bold));
+        col.Controls.Add(Ui.Text("Швидка — чи всі файли бекапу на місці і (для Google Drive) чи збігаються з MD5, який порахував Google; без завантаження. " +
+                                 "Повна — завантажує кожен файл сховища, звіряє SHA-256 із записаним у момент бекапу і розшифровує кожен блок. " +
+                                 "Займає час і трафік, як усе сховище.", color: Ui.Muted));
+        var r1 = Ui.Row();
+        var quick = Ui.Secondary("Швидка перевірка");
+        quick.Click += (_, _) => RunOp("Швидка перевірка", (p, ct) => Summ(_s.Check(false, p, ct)));
+        var full = Ui.Secondary("Повна перевірка");
+        full.Click += (_, _) => RunOp("Повна перевірка", (p, ct) => Summ(_s.Check(true, p, ct)));
+        var record = Ui.Secondary("Записати суми наявних файлів");
+        record.Click += (_, _) => RunOp("Запис сум", (p, ct) => $"Додано в SHA256SUMS/MD5SUMS файлів: {_s.RecordSums(p, ct):N0}.");
+        r1.Controls.AddRange([quick, full, record]);
+        col.Controls.Add(r1);
+
+        // Числа й прапорці зберігаються одразу; розклад у Windows — лише кнопкою «Застосувати розклад».
+        foreach (var n in new[] { _keepLast, _keepDaily, _keepWeekly, _keepMonthly, _fullEvery, _threads })
+            n.ValueChanged += (_, _) => { SaveMaintenanceSettings(); UpdateMaintenanceTexts(); };
+        _verifyHashes.CheckedChanged += (_, _) => { SaveMaintenanceSettings(); UpdateMaintenanceTexts(); };
+        UpdateMaintenanceTexts();
 
         col.Controls.Add(Ui.Text("Безпека", 12f, FontStyle.Bold));
         var r5 = Ui.Row();
@@ -371,14 +461,28 @@ internal sealed class MainForm : Form
         col.Controls.Add(r5);
 
         var r6 = Ui.Row();
-        _threads.Value = _s.Settings.Threads;
         r6.Controls.Add(Ui.Text("Потоків шифрування (0 — усі ядра):"));
         r6.Controls.Add(_threads);
         col.Controls.Add(r6);
 
-        _lockWhileBusy.AddRange([quick, full, prune, changePw]);
+        _lockWhileBusy.AddRange([quick, full, prune, changePw, applySched]);
         page.Controls.Add(col);
         return page;
+    }
+
+    private readonly Label _schedStatus = Ui.Text("", color: Ui.Muted);
+    private readonly Label _retentionText = Ui.Text("", color: Ui.Muted);
+
+    private void UpdateMaintenanceTexts()
+    {
+        var sched = _s.Settings.Schedule;
+        var last = _s.Local.LastBackupOk()?.ToLocalTime();
+        var fc = _s.Local.LastFullCheck(_s.Repo.Config.RepoId)?.ToLocalTime();
+        _schedStatus.Text =
+            (Scheduler.IsEnabled() ? $"Зараз: {sched.Describe()}, наступний — {HumanNext(sched.NextSlot(DateTime.Now))}. " : "Зараз розклад вимкнено. ") +
+            (last is { } l ? $"Останній вдалий бекап — {Human(l)}" + (sched.BackupDue(l, DateTime.Now) ? " (ПРОСТРОЧЕНО)" : "") + ". " : "Вдалого бекапу з цього ПК ще не було. ") +
+            (fc is { } f ? $"Остання повна перевірка — {Human(f)}." : "Повної перевірки ще не було.");
+        _retentionText.Text = _s.Settings.Retention.Describe();
     }
 
     private static string Summ(Core.Maintenance.CheckResult r) =>
@@ -387,43 +491,33 @@ internal sealed class MainForm : Form
               : $"Знайдено проблем: {r.Problems.Count}. Перша: {r.Problems[0]} (усі — у журналі).")
         + (r.Unrecorded > 0 ? $" Файлів без запису в SHA256SUMS: {r.Unrecorded} — «Записати суми наявних файлів»." : "");
 
-    private void SaveMaintenanceSettings()
+    /// <summary>
+    /// Зберегти числа й прапорці вкладки. День, час і ввімкнення розкладу — лише з <paramref name="withSchedule"/>
+    /// (кнопка «Застосувати розклад»): інакше день почав би діяти, а задача у Windows лишилась старою.
+    /// </summary>
+    private void SaveMaintenanceSettings(bool withSchedule = false)
     {
         var s = _s.Settings.Clone();
         s.Retention = new RetentionPolicy { KeepLast = (int)_keepLast.Value, KeepDaily = (int)_keepDaily.Value, KeepWeekly = (int)_keepWeekly.Value, KeepMonthly = (int)_keepMonthly.Value };
         s.Threads = (int)_threads.Value;
+        var old = _s.Settings.Schedule;
         s.Schedule = new ScheduleSetting
         {
-            Enabled = _schedOn.Checked,
-            Time = _schedAt.Value.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture),
-            Day = ScheduleDays[Math.Max(0, _schedDay.SelectedIndex)].Day,
+            Enabled = withSchedule ? _schedOn.Checked : old.Enabled,
+            Time = withSchedule ? _schedAt.Value.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture) : old.Time,
+            Day = withSchedule ? ScheduleDays[Math.Max(0, _schedDay.SelectedIndex)].Day : old.Day,
             VerifyHashes = _verifyHashes.Checked,
             FullCheckDays = (int)_fullEvery.Value,
         };
         _s.UpdateSettings(s);
-        _phase.Text = "Налаштування збережено.";
+        if (!_busy) _phase.Text = "Налаштування збережено.";
     }
-
-    private string LastBackupStatus()
-    {
-        var sched = _s.Settings.Schedule;
-        var last = _s.Local.LastBackupOk()?.ToLocalTime();
-        var state = last is null ? "вдалого бекапу з цього ПК ще не було"
-            : $"останній вдалий бекап — {last:dd.MM.yyyy HH:mm}";
-        var due = sched.BackupDue(last, DateTime.Now) ? " Бекап ПРОСТРОЧЕНО — за розкладом він почнеться при першій можливості." : "";
-        return $"Розклад: {sched.Describe()}; {state}.{due}";
-    }
-
-    private string FullCheckStatus() =>
-        _s.Local.LastFullCheckUtc.TryGetValue(_s.Repo.Config.RepoId, out var t)
-            ? $"Остання повна перевірка: {t.ToLocalTime():dd.MM.yyyy HH:mm}."
-            : "Повної перевірки цього сховища з цього ПК ще не було — бекап за розкладом зробить її першим же запуском.";
 
     private void ApplySchedule()
     {
         try
         {
-            SaveMaintenanceSettings();
+            SaveMaintenanceSettings(withSchedule: true);
             if (_schedOn.Checked)
             {
                 if (LocalState.TryLoadKey(_s.Repo.Config.RepoId) is null)
@@ -436,7 +530,11 @@ internal sealed class MainForm : Form
             }
             else Scheduler.Disable();
             RefreshOverview();
-            MessageBox.Show(this, Scheduler.Describe(), "Розклад");
+            UpdateMaintenanceTexts();
+            var sched = _s.Settings.Schedule;
+            MessageBox.Show(this, _schedOn.Checked
+                ? $"Розклад увімкнено: {sched.Describe()}.\nНаступний бекап — {HumanNext(sched.NextSlot(DateTime.Now))}.\n\nЯкщо ПК у цей час буде вимкнений, бекап почнеться після входу в Windows."
+                : "Розклад вимкнено. Бекапи робитимуться лише кнопкою «Зробити бекап зараз».", "Розклад");
         }
         catch (InvalidOperationException ex) { Ui.Error(this, "Не вдалося змінити розклад: " + ex.Message); }
     }
@@ -465,21 +563,52 @@ internal sealed class MainForm : Form
 
     private void RefreshOverview()
     {
-        _repoLabel.Text = "Сховище: " + _s.Local.RepoPath;
-        if (_s.Local.LastRunUtc is { } t)
-        {
-            _lastRun.Text = $"{_s.Local.LastRunKind} {t.ToLocalTime():dd.MM.yyyy HH:mm}: {(_s.Local.LastRunOk ? "успішно" : "ПОМИЛКА")} — {_s.Local.LastRunSummary}";
-            _lastRun.ForeColor = _s.Local.LastRunOk ? Ui.Good : Ui.Bad;
-        }
-        else { _lastRun.Text = "Бекапів з цього ПК ще не було."; _lastRun.ForeColor = Ui.Muted; }
+        var sched = _s.Settings.Schedule;
+        var schedOn = Scheduler.IsEnabled();
+        var lastOk = _s.Local.LastBackupOk()?.ToLocalTime();
+        var now = DateTime.Now;
+
+        // Картка стану: одна відповідь на «чи все гаразд».
+        if (_s.Local.LastRunUtc is { } t && !_s.Local.LastRunOk)
+            _status.Show(StatusLevel.Bad, "Остання операція не вдалася",
+                $"{_s.Local.LastRunKind} {Human(t.ToLocalTime())}: {_s.Local.LastRunSummary}. Подробиці — у вкладці «Журнал».");
+        else if (lastOk is null)
+            _status.Show(StatusLevel.Warn, "Бекапу ще не було",
+                "Натисніть «Зробити бекап зараз». Перший бекап завантажує все, наступні — лише зміни.");
+        else if (schedOn && sched.BackupDue(lastOk, now))
+            _status.Show(StatusLevel.Warn, "Бекап прострочено",
+                $"Останній вдалий — {Human(lastOk.Value)}. Він почнеться сам при першій можливості, або натисніть «Зробити бекап зараз».");
+        else if (!schedOn)
+            _status.Show(StatusLevel.Warn, "Розклад вимкнено",
+                $"Останній бекап — {Human(lastOk.Value)}. Увімкніть розклад, щоб копії робились самі.");
+        else
+            _status.Show(StatusLevel.Good, "Усе гаразд",
+                $"Останній бекап — {Human(lastOk.Value)}. Наступний — {HumanNext(sched.NextSlot(now))}.");
+        _goSchedule.Visible = !schedOn;
+
+        _factStorage.Text = StorageLocation.IsDrive(_s.Local.RepoPath)
+            ? $"Google Drive: Мій диск/{GoogleDriveStorage.RootNameOf(_s.Local.RepoPath)}"
+            : _s.Local.RepoPath;
+        _factLast.Text = _s.Local.LastRunUtc is { } lr
+            ? $"{_s.Local.LastRunKind} {Human(lr.ToLocalTime())} — {(_s.Local.LastRunOk ? "успішно" : "ПОМИЛКА")}"
+            : "ще не було";
+        _factLast.ForeColor = _s.Local.LastRunUtc is null ? Ui.Muted : _s.Local.LastRunOk ? Ui.Good : Ui.Bad;
         try
         {
             var snaps = Snapshot.List(_s.Repo);
-            _versions.Text = snaps.Count == 0 ? "Версій у сховищі: немає." :
-                $"Версій у сховищі: {snaps.Count}, найновіша — {Snapshot.TimeFromName(snaps[^1]).ToLocalTime():dd.MM.yyyy HH:mm}. Тек для збереження: {_s.Settings.Sources.Count(x => x.Enabled)}.";
+            _factVersions.Text = snaps.Count == 0 ? "немає"
+                : $"{snaps.Count}, найновіша — {Human(Snapshot.TimeFromName(snaps[^1]).ToLocalTime())}";
+            _factVersions.ForeColor = SystemColors.ControlText;
         }
-        catch (IOException ex) { _versions.Text = "Сховище недоступне: " + ex.Message; }
-        _schedule.Text = Scheduler.Describe();
+        catch (IOException ex) { _factVersions.Text = "сховище недоступне: " + ex.Message; _factVersions.ForeColor = Ui.Bad; }
+        var on = _s.Settings.Sources.Count(x => x.Enabled);
+        _factSources.Text = on == 0 ? "не вибрано жодної — вкладка «Що зберігати»" : $"{on} (вкладка «Що зберігати»)";
+        _factSources.ForeColor = on == 0 ? Ui.Bad : SystemColors.ControlText;
+        _factSchedule.Text = schedOn
+            ? $"{sched.Describe()}; наступний — {HumanNext(sched.NextSlot(now))}" + (sched.VerifyHashes ? "; зі звіркою хешів усіх файлів" : "")
+            : "вимкнено";
+        _factCheck.Text = (_s.Local.LastFullCheck(_s.Repo.Config.RepoId)?.ToLocalTime() is { } fc ? $"повна — {Human(fc)}" : "повної ще не було") +
+                          (sched.FullCheckDays > 0 ? $"; за розкладом раз на {sched.FullCheckDays} дн." : "");
         _gdriveHint.Text = StorageLocation.IsDrive(_s.Local.RepoPath)
             ? "Сховище прямо в Google Drive (API): кожен файл після завантаження звіряється з MD5, який порахував Google, " +
               "а швидка перевірка звіряє всі файли в хмарі без завантаження. Бекап завершено — значить, усе вже в хмарі."
@@ -525,7 +654,8 @@ internal sealed class MainForm : Form
         foreach (var c in _lockWhileBusy) c.Enabled = false;
         _progress = new BackupProgress();
         _cts = new CancellationTokenSource();
-        _cancel.Enabled = true;
+        _cancel.Enabled = _cancel.Visible = true;
+        _details.Visible = _current.Visible = true;
         _phase.Text = title + "…";
         AppendLog($"──── {title} ────");
         _timer.Start();
@@ -543,7 +673,8 @@ internal sealed class MainForm : Form
             PumpProgress();
             _busy = false;
             foreach (var c in _lockWhileBusy) c.Enabled = true;
-            _cancel.Enabled = false;
+            _cancel.Enabled = _cancel.Visible = false;
+            _current.Visible = false; // підсумок (_details) лишається видно
             if (error is OperationCanceledException)
             {
                 _phase.Text = title + ": скасовано.";
@@ -562,6 +693,7 @@ internal sealed class MainForm : Form
                 afterOk?.Invoke();
             }
             RefreshOverview();
+            UpdateMaintenanceTexts();
         }
     }
 
@@ -598,7 +730,9 @@ internal sealed class MainForm : Form
         try { names = Snapshot.List(_s.Repo); }
         catch (IOException ex) { Ui.Error(this, "Сховище недоступне: " + ex.Message); return; }
         foreach (var n in Enumerable.Reverse(names))
-            _snapList.Items.Add(new ListViewItem([Snapshot.TimeFromName(n).ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss"), "…", "", "", ""]) { Tag = n });
+            _snapList.Items.Add(new ListViewItem([Snapshot.TimeFromName(n).ToLocalTime().ToString("dd.MM.yyyy HH:mm"), "…", "", "", ""]) { Tag = n });
+        if (_snapList.Items.Count == 0) _tree.Nodes.Add("У сховищі ще немає версій — зробіть бекап на вкладці «Огляд».");
+        else _snapList.Items[0].Selected = true; // найновіша — одразу відкрита
     }
 
     private async Task OpenSelectedSnapshot()

@@ -16,7 +16,8 @@ public static class ScheduleChecks
     public static IEnumerable<(string Name, Action Run)> All()
     {
         yield return ("Розклад: щонеділі 21:00 — пропущений бекап доганяється, зайвий не робиться", WeeklyDue);
-        yield return ("Розклад: щодня — прострочка рахується від учорашнього моменту", DailyDue);
+        yield return ("Розклад: щодня — прострочка рахується від учорашнього моменту; наступний момент", DailyDue);
+        yield return ("Політика версій людською мовою (відмінки)", RetentionDescribe);
         yield return ("Звірка хешів: вміст змінено без зміни дати й розміру — нова версія, рядок у журналі", VerifyHashesCatchesSilentChange);
         yield return ("Політика за замовчуванням: лишаються версії за цей і за минулий тиждень", TwoWeeksRetention);
     }
@@ -62,6 +63,21 @@ public static class ScheduleChecks
         Assert.True(!s.BackupDue(L(22, 21, 10), L(23, 10)), "учора ввечері був — не прострочено");
         Assert.True(s.BackupDue(L(21, 21, 10), L(23, 10)), "позавчора — прострочено");
         Assert.True(AppSettings.Parse(new AppSettings { Schedule = s }.Serialize()).Schedule.Day is null, "«щодня» зберігається як null");
+        Assert.Equal(L(23, 21), s.NextSlot(L(23, 10)), "щодня: наступний — сьогодні ввечері");
+        var w = new ScheduleSetting();
+        Assert.Equal(L(29, 21), w.NextSlot(L(23, 10)), "щотижня: наступна неділя");
+        Assert.Equal(L(29, 21), w.NextSlot(L(22, 21, 0, 30)), "щойно минув — через тиждень");
+        Assert.Equal(L(22, 21), w.NextSlot(L(22, 20)), "у неділю до 21:00 — сьогодні");
+        Assert.Equal("неділя", ScheduleSetting.DayName(DayOfWeek.Sunday), "назва дня");
+    }
+
+    static void RetentionDescribe()
+    {
+        Assert.Equal("Лишатимуться: найновіша версія; по одній за кожен із 2 останніх тижнів. Старіші видаляються з хмари назавжди.",
+            new RetentionPolicy().Describe(), "політика за замовчуванням");
+        Assert.Equal("Лишатимуться: 3 останні версії; по одній за кожен із 7 останніх днів; по одній за останній тиждень; по одній за кожен із 12 останніх місяців. Старіші видаляються з хмари назавжди.",
+            new RetentionPolicy { KeepLast = 3, KeepDaily = 7, KeepWeekly = 1, KeepMonthly = 12 }.Describe(), "відмінки й усі види");
+        Assert.True(new RetentionPolicy { KeepLast = 5, KeepWeekly = 0 }.Describe().StartsWith("Лишатимуться: 5 останніх версій."), "5 — «останніх версій»");
     }
 
     static void VerifyHashesCatchesSilentChange()

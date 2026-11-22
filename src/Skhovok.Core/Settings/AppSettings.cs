@@ -34,6 +34,19 @@ public sealed class RetentionPolicy
     public int KeepDaily { get; set; }
     public int KeepWeekly { get; set; } = 2;
     public int KeepMonthly { get; set; }
+
+    /// <summary>Людською мовою: які версії лишатимуться після чистки.</summary>
+    public string Describe()
+    {
+        static string Plural(int n, string one, string few, string many) =>
+            (n % 10 == 1 && n % 100 != 11) ? one : (n % 10 is >= 2 and <= 4 && (n % 100 < 12 || n % 100 > 14)) ? few : many;
+        var parts = new List<string> { KeepLast <= 1 ? "найновіша версія" : $"{KeepLast} {Plural(KeepLast, "остання версія", "останні версії", "останніх версій")}" };
+        static string Per(int n, string single, string gen) => n == 1 ? $"по одній за {single}" : $"по одній за кожен із {n} {gen}";
+        if (KeepDaily > 0) parts.Add(Per(KeepDaily, "останній день", "останніх днів"));
+        if (KeepWeekly > 0) parts.Add(Per(KeepWeekly, "останній тиждень", "останніх тижнів"));
+        if (KeepMonthly > 0) parts.Add(Per(KeepMonthly, "останній місяць", "останніх місяців"));
+        return "Лишатимуться: " + string.Join("; ", parts) + ". Старіші видаляються з хмари назавжди.";
+    }
 }
 
 public sealed class ScheduleSetting
@@ -65,6 +78,13 @@ public sealed class ScheduleSetting
     /// </summary>
     public bool BackupDue(DateTime? lastOkLocal, DateTime nowLocal) =>
         lastOkLocal is not { } last || last < LastSlot(nowLocal.AddMinutes(1));
+
+    /// <summary>Наступний призначений момент після <paramref name="nowLocal"/>.</summary>
+    public DateTime NextSlot(DateTime nowLocal) => LastSlot(nowLocal).AddDays(Day is null ? 1 : 7);
+
+    /// <summary>«неділя», «понеділок»… — без залежності від мовних даних системи.</summary>
+    public static string DayName(DayOfWeek d) =>
+        ((string[])["неділя", "понеділок", "вівторок", "середа", "четвер", "п'ятниця", "субота"])[(int)d];
 
     public string Describe() =>
         (Day is { } d ? $"щотижня, {UkrainianDay(d)}" : "щодня") + $" о {At.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture)}";

@@ -9,6 +9,7 @@ internal static class Ui
     public static readonly Color AccentSoft = Color.FromArgb(232, 240, 251);
     public static readonly Color Good = Color.FromArgb(22, 128, 61);
     public static readonly Color Bad = Color.FromArgb(185, 28, 28);
+    public static readonly Color Warn = Color.FromArgb(180, 95, 6);
     public static readonly Color Muted = Color.FromArgb(90, 98, 110);
 
     public static Label Text(string text, float size = 9.75f, FontStyle style = FontStyle.Regular, Color? color = null) => new()
@@ -107,9 +108,12 @@ internal sealed class SetupForm : Form
         col.Controls.Add(_create);
         col.Controls.Add(_connect);
 
-        col.Controls.Add(Ui.Text("Тека сховища (зашифровані файли). Тека Google Drive — і копії самі підуть у хмару:", style: FontStyle.Bold));
+        col.Controls.Add(Ui.Text("Де зберігати зашифровані копії:", style: FontStyle.Bold));
         var pathRow = Ui.Row();
-        _path.Text = string.IsNullOrEmpty(local.RepoPath) ? Ui.DefaultRepoPath() : local.RepoPath;
+        // Вхід у Google уже виконано — пропонуємо Google Drive напряму (рекомендовано), інакше теку.
+        _path.Text = !string.IsNullOrEmpty(local.RepoPath) ? local.RepoPath
+            : StorageLocation.HasClient && StorageLocation.LoadToken() is not null ? GoogleDriveStorage.Scheme + StorageLocation.DefaultDriveFolder
+            : Ui.DefaultRepoPath();
         var browse = Ui.Secondary("Огляд…");
         browse.Click += (_, _) =>
         {
@@ -119,11 +123,12 @@ internal sealed class SetupForm : Form
         var drive = Ui.Secondary("Google Drive напряму…");
         drive.Click += async (_, _) => await DriveSignInAsync();
         pathRow.Controls.Add(_path);
-        pathRow.Controls.Add(browse);
         pathRow.Controls.Add(drive);
+        pathRow.Controls.Add(browse);
         col.Controls.Add(pathRow);
-        col.Controls.Add(Ui.Text("«Google Drive напряму» — без Google Drive для ПК, через API: кожен файл після завантаження " +
-                                 "звіряється з MD5, який порахував Google. Сховок бачить лише файли, створені ним самим.", color: Ui.Muted));
+        col.Controls.Add(Ui.Text("Рекомендовано: «Google Drive напряму» (gdrive://…) — через API, без Google Drive для ПК: кожен файл після завантаження " +
+                                 "звіряється з MD5, який порахував Google, а бекап завершено — значить, усе вже в хмарі. Сховок бачить лише файли, створені ним самим. " +
+                                 "«Огляд…» — звичайна тека (зовнішній диск, мережева тека, тека Google Drive для ПК).", color: Ui.Muted));
 
         col.Controls.Add(Ui.Text("Пароль (не коротший за 12 символів; краще фраза з кількох слів):", style: FontStyle.Bold));
         col.Controls.Add(_pass1);
