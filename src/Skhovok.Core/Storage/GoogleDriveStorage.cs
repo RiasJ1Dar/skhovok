@@ -229,6 +229,19 @@ public sealed class GoogleDriveStorage : IStorage, IRemoteChecksums, IDisposable
         lock (_lock) _files.Remove(path);
     }
 
+    /// <summary>
+    /// Перемістити ВСЮ теку сховища в кошик Google Drive (звідти її можна повернути 30 днів).
+    /// Лише для самоперевірки: прибрати тестове сховище. Після виклику екземпляр порожній.
+    /// </summary>
+    public void TrashWholeStorage()
+    {
+        string rootId;
+        lock (_lock) rootId = _folders[""];
+        var meta = new JsonObject { ["trashed"] = true };
+        Send(() => new HttpRequestMessage(HttpMethod.Patch, new Uri(_api, $"drive/v3/files/{rootId}?fields=id")) { Content = JsonBody(meta) }).Dispose();
+        lock (_lock) { _files.Clear(); _folders.Clear(); }
+    }
+
     public IReadOnlyList<string> List(string dir, bool recursive = false)
     {
         dir = Norm(dir);

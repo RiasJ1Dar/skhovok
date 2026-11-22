@@ -12,6 +12,8 @@ static class Program
             return RunCommand(args);
         if (args.Length > 0 && args[0] == "gdrive")
             return GDriveCommand.Run(args[1..]);
+        if (args.Length > 0 && args[0] == "selftest")
+            return SelfTestCommand.Run(args[1..]);
         if (args.Length > 1 && args[0] == "hash" && args[1] != "--gui")
             return HashCommand.Run(args[1..]);
 
