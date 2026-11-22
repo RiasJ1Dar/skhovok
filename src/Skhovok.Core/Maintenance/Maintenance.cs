@@ -5,7 +5,7 @@ using Skhovok.Core.Settings;
 
 namespace Skhovok.Core.Maintenance;
 
-public sealed record CheckResult(int Packs, int Chunks, int Snapshots, IReadOnlyList<string> Problems, int FilesHashed = 0, int Unrecorded = 0)
+public sealed record CheckResult(int Packs, int Chunks, int Snapshots, IReadOnlyList<string> Problems, int FilesHashed = 0, int Unrecorded = 0, int CloudVerified = 0)
 {
     public bool Ok => Problems.Count == 0;
 }
@@ -24,7 +24,7 @@ public sealed class CheckEngine(Repository repo, BackupProgress progress)
         var problems = new List<string>();
         void Problem(string p) { problems.Add(p); Interlocked.Increment(ref progress.Errors); progress.Info("ПРОБЛЕМА: " + p); }
 
-        var (hashed, unrecorded) = CheckFileSums(full, Problem, ct);
+        var (hashed, unrecorded, cloud) = CheckFileSums(full, Problem, ct);
 
         progress.Phase = "Перевірка знімків";
         var snapshots = Snapshot.List(repo);
@@ -79,29 +79,41 @@ public sealed class CheckEngine(Repository repo, BackupProgress progress)
         }
         progress.Phase = problems.Count == 0 ? "Сховище в порядку" : "Знайдено проблеми";
         progress.Info($"Перевірено знімків {snapshots.Count}, пакетів {byPack.Count}, блоків {chunks:N0}" +
-                      (full ? $", файлів за SHA-256 {hashed:N0}" : "") + $"; проблем {problems.Count}.");
-        return new CheckResult(byPack.Count, chunks, snapshots.Count, problems, hashed, unrecorded);
+                      (full ? $", файлів за SHA-256 {hashed:N0}" : "") + (cloud > 0 ? $", у хмарі за MD5 сервера {cloud:N0}" : "") +
+                      $"; проблем {problems.Count}.");
+        return new CheckResult(byPack.Count, chunks, snapshots.Count, problems, hashed, unrecorded, cloud);
     }
 
     /// <summary>
     /// Звірка файлів сховища з SHA256SUMS. Швидка — лише наявність; повна — читає кожен файл і рахує SHA-256.
     /// Розбіжність означає, що на диску (в хмарі) лежить не те, що Сховок записав.
     /// </summary>
-    private (int Hashed, int Unrecorded) CheckFileSums(bool full, Action<string> problem, CancellationToken ct)
+    private (int Hashed, int Unrecorded, int Cloud) CheckFileSums(bool full, Action<string> problem, CancellationToken ct)
     {
         var sums = repo.Checksums.Sums;
+        // Хмара сама рахує MD5 кожного файлу (Google Drive API: md5Checksum) — звірка без завантаження.
+        var remote = repo.Checksums.Inner as Storage.IRemoteChecksums;
+        int cloud = 0;
         progress.Phase = full ? "Звірка файлів сховища за SHA-256" : "Наявність файлів сховища";
         progress.FilesTotal = sums.Count;
         progress.FilesDone = 0;
         int hashed = 0;
-        foreach (var (path, (sha, _)) in sums.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        foreach (var (path, (sha, md5)) in sums.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
             ct.ThrowIfCancellationRequested();
             progress.CurrentFile = path;
             try
             {
-                if (!repo.Storage.Exists(path)) problem($"Файлу {path} немає в сховищі, хоча його було записано.");
-                else if (full)
+                if (!repo.Storage.Exists(path)) { problem($"Файлу {path} немає в сховищі, хоча його було записано."); Interlocked.Increment(ref progress.FilesDone); continue; }
+                if (remote is not null && md5.Length > 0)
+                {
+                    var server = remote.RemoteMd5(path);
+                    if (string.IsNullOrEmpty(server)) problem($"{remote.RemoteName} не повідомив MD5 файлу {path}.");
+                    else if (!server.Equals(md5, StringComparison.OrdinalIgnoreCase))
+                        problem($"Файл {path} у {remote.RemoteName} відрізняється від записаного (MD5 сервера {server} замість {md5}).");
+                    else cloud++;
+                }
+                if (full)
                 {
                     var actual = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(repo.Storage.ReadAll(path)));
                     hashed++;
@@ -115,7 +127,7 @@ public sealed class CheckEngine(Repository repo, BackupProgress progress)
         if (unrecorded > 0)
             progress.Info($"Файлів без запису в SHA256SUMS: {unrecorded} (записані до появи обліку або під час перерваного бекапу). " +
                           "Їх можна додати кнопкою «Записати суми наявних файлів».");
-        return (hashed, unrecorded);
+        return (hashed, unrecorded, cloud);
     }
 }
 

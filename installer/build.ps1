@@ -6,12 +6,16 @@ $csproj = Join-Path $root 'src\Skhovok.App\Skhovok.App.csproj'
 $version = ([xml](Get-Content $csproj -Raw)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
 if (-not $version) { throw "Не знайдено <Version> у $csproj" }
 
+# ISCC: змінна ISCC (повний шлях), потім PATH, потім стандартні теки Inno Setup 6/7.
 $iscc = @(
-    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-    "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+    $env:ISCC,
+    (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source,
+    "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe", "$env:ProgramFiles\Inno Setup 7\ISCC.exe",
+    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
     "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
-if (-not $iscc) { throw 'Немає Inno Setup 6 (ISCC.exe). Встановити: winget install JRSoftware.InnoSetup' }
+) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+if (-not $iscc) { throw 'Немає Inno Setup (ISCC.exe). Вкажіть шлях у змінній ISCC або додайте теку Inno Setup у PATH.' }
+Write-Host "== ISCC: $iscc"
 
 Write-Host "== Сховок $version"
 Write-Host '== Перевірки'

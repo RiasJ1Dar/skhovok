@@ -115,8 +115,8 @@ public sealed class Session : IDisposable
 
     public static Session Start(LocalState local, Repository repo, bool rememberKey)
     {
-        // Storage — обгортка з обліком сум; шлях теки — у вкладеному FolderStorage.
-        local.RepoPath = ((FolderStorage)repo.Checksums.Inner).Root;
+        // Storage — обгортка з обліком сум; місце сховища — у вкладеному сховищі.
+        local.RepoPath = StorageLocation.Of(repo.Checksums.Inner);
         local.RememberKey = rememberKey;
         if (rememberKey) LocalState.StoreKey(repo.Config.RepoId, repo.ExportMasterKey());
         else LocalState.ForgetKey(repo.Config.RepoId);
@@ -130,7 +130,7 @@ public sealed class Session : IDisposable
     public static Session? TryResume(LocalState local)
     {
         if (string.IsNullOrEmpty(local.RepoPath)) return null;
-        var storage = new FolderStorage(local.RepoPath);
+        var storage = StorageLocation.Open(local.RepoPath);
         if (!Repository.IsRepository(storage)) return null;
         var cfg = Repository.ReadConfig(storage);
         var key = LocalState.TryLoadKey(cfg.RepoId);
@@ -169,8 +169,9 @@ public sealed class Session : IDisposable
         if (exe is null || !exe.EndsWith("Skhovok.exe", StringComparison.OrdinalIgnoreCase)) return;
         var rel = $"{RepoPaths.Program}/Skhovok.exe";
         var bytes = File.ReadAllBytes(exe);
+        // Звірка за записаним SHA256SUMS — без завантаження 50 МБ із хмари при кожному бекапі.
         if (Repo.Storage.Exists(rel) && Repo.Storage.Size(rel) == bytes.Length &&
-            SHA256.HashData(Repo.Storage.ReadAll(rel)).AsSpan().SequenceEqual(SHA256.HashData(bytes))) return;
+            Repo.Checksums.Sums.TryGetValue(rel, out var rec) && rec.Sha256 == Convert.ToHexString(SHA256.HashData(bytes))) return;
         Repo.Storage.WriteAll(rel, bytes, overwrite: true);
         p.Info("Копію програми покладено в сховище: program\\Skhovok.exe");
     }

@@ -1,4 +1,4 @@
-; Інсталятор Сховку — Inno Setup 6 (https://jrsoftware.org/isinfo.php, безкоштовний).
+; Інсталятор Сховку — Inno Setup 6 або 7 (https://jrsoftware.org/isinfo.php, безкоштовний).
 ; Збирати не вручну, а скриптом installer\build.ps1: він публікує exe і передає версію з csproj.
 ;
 ; Що НЕ робить деінсталяція — свідомо:

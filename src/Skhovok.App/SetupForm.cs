@@ -116,9 +116,14 @@ internal sealed class SetupForm : Form
             using var d = new FolderBrowserDialog { Description = "Тека сховища", UseDescriptionForTitle = true, SelectedPath = Directory.Exists(_path.Text) ? _path.Text : "" };
             if (d.ShowDialog(this) == DialogResult.OK) _path.Text = d.SelectedPath;
         };
+        var drive = Ui.Secondary("Google Drive напряму…");
+        drive.Click += async (_, _) => await DriveSignInAsync();
         pathRow.Controls.Add(_path);
         pathRow.Controls.Add(browse);
+        pathRow.Controls.Add(drive);
         col.Controls.Add(pathRow);
+        col.Controls.Add(Ui.Text("«Google Drive напряму» — без Google Drive для ПК, через API: кожен файл після завантаження " +
+                                 "звіряється з MD5, який порахував Google. Сховок бачить лише файли, створені ним самим.", color: Ui.Muted));
 
         col.Controls.Add(Ui.Text("Пароль (не коротший за 12 символів; краще фраза з кількох слів):", style: FontStyle.Bold));
         col.Controls.Add(_pass1);
@@ -148,6 +153,35 @@ internal sealed class SetupForm : Form
         _ok.Text = create ? "Створити сховище" : "Підключити";
     }
 
+    /// <summary>Вхід у Google: за потреби — вибір файлу OAuth-клієнта, далі браузер; місце сховища стає «gdrive://Skhovok».</summary>
+    private async Task DriveSignInAsync()
+    {
+        try
+        {
+            if (!StorageLocation.HasClient)
+            {
+                using var d = new OpenFileDialog
+                {
+                    Title = "Файл OAuth-клієнта Google (client_secret_….json з Google Cloud Console)",
+                    Filter = "Клієнт Google|client_secret*.json;*.json",
+                };
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                StorageLocation.ImportClient(d.FileName);
+            }
+            _ok.Enabled = false;
+            _status.Text = "У браузері відкрито вхід у Google — увійдіть і дозвольте доступ (до 5 хвилин)…";
+            await this.OffUi(() => { StorageLocation.SignIn(); return 0; });
+            _path.Text = GoogleDriveStorage.Scheme + StorageLocation.DefaultDriveFolder;
+            _status.Text = "Вхід у Google виконано. Сховище буде в «Мій диск/" + StorageLocation.DefaultDriveFolder + "».";
+        }
+        catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException)
+        {
+            _status.Text = "";
+            Ui.Error(this, ex.Message);
+        }
+        finally { _ok.Enabled = true; }
+    }
+
     private async Task GoAsync()
     {
         var path = _path.Text.Trim();
@@ -162,13 +196,13 @@ internal sealed class SetupForm : Form
         {
             if (create)
             {
-                var (repo, code) = await this.OffUi(() => Repository.Create(new FolderStorage(path), secret));
+                var (repo, code) = await this.OffUi(() => Repository.Create(StorageLocation.Open(path), secret));
                 using (var rc = new RecoveryCodeForm(code, path)) rc.ShowDialog(this);
                 Result = Session.Start(_local, repo, remember);
             }
             else
             {
-                var storage = new FolderStorage(path);
+                var storage = await this.OffUi(() => StorageLocation.Open(path));
                 if (!Repository.IsRepository(storage)) throw new FileNotFoundException("У цій теці немає сховища (немає файлу skhovok.config).");
                 var repo = await this.OffUi(() => recovery ? Repository.OpenWithRecoveryCode(storage, secret) : Repository.OpenWithPassword(storage, secret));
                 Result = Session.Start(_local, repo, remember);

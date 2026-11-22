@@ -133,7 +133,11 @@ internal sealed class MainForm : Form
         backup.Font = new Font("Segoe UI", 12f, FontStyle.Bold);
         backup.Click += (_, _) => StartBackup();
         var open = Ui.Secondary("Відкрити теку сховища");
-        open.Click += (_, _) => Process.Start("explorer.exe", _s.Local.RepoPath);
+        open.Click += (_, _) =>
+        {
+            if (StorageLocation.IsDrive(_s.Local.RepoPath)) Process.Start(new ProcessStartInfo("https://drive.google.com/drive/my-drive") { UseShellExecute = true });
+            else Process.Start("explorer.exe", _s.Local.RepoPath);
+        };
         row.Controls.Add(backup);
         row.Controls.Add(open);
         _lockWhileBusy.Add(backup);
@@ -416,7 +420,10 @@ internal sealed class MainForm : Form
         }
         catch (IOException ex) { _versions.Text = "Сховище недоступне: " + ex.Message; }
         _schedule.Text = Scheduler.Describe();
-        _gdriveHint.Text = _s.Local.RepoPath.StartsWith("G:", StringComparison.OrdinalIgnoreCase)
+        _gdriveHint.Text = StorageLocation.IsDrive(_s.Local.RepoPath)
+            ? "Сховище прямо в Google Drive (API): кожен файл після завантаження звіряється з MD5, який порахував Google, " +
+              "а швидка перевірка звіряє всі файли в хмарі без завантаження. Бекап завершено — значить, усе вже в хмарі."
+            : _s.Local.RepoPath.StartsWith("G:", StringComparison.OrdinalIgnoreCase)
             ? "Сховище в Google Drive: файли вивантажує в хмару сам Google Drive для ПК. Після великого бекапу дочекайтесь, поки його значок у треї покаже «синхронізовано», і лише тоді вимикайте ПК."
             : "Увага: сховище не в теці Google Drive — копії лежать лише там, де вказано.";
     }
