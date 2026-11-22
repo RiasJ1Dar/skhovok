@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Skhovok</AssemblyName>
     <RootNamespace>Skhovok.App</RootNamespace>
-    <Version>0.3.0</Version>
+    <Version>0.3.1</Version>
     <Product>Сховок — зашифровані резервні копії</Product>
     <Company>Tertipliatsky</Company>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
