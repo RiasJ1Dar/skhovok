@@ -12,30 +12,36 @@ using Skhovok.Core.Storage;
 namespace Skhovok.App;
 
 /// <summary>
-/// <c>Skhovok.exe selftest [--local] [--size МБ] [--keep]</c> — наскрізна перевірка всього шляху користувача
-/// на СПРАВЖНЬОМУ сховищі: окрема тека «Skhovok-selftest» у Google Drive (або тимчасова тека з <c>--local</c>).
+/// <c>Skhovok.exe selftest [--local] [--size МБ] [--copy-from ТЕКА]… [--keep]</c> — наскрізна перевірка всього
+/// шляху користувача на СПРАВЖНЬОМУ сховищі: окрема тека «Skhovok-selftest» у Google Drive (або тимчасова
+/// тека з <c>--local</c>).
 /// <para>
-/// Дані — лише згенеровані (оригінали не чіпаються): кирилиця, вкладені теки, порожні файл і тека, дублікат,
-/// великі випадкові файли на кілька пакетів. Кроки: створення сховища → бекап → швидка і повна перевірка →
-/// зміни (у т.ч. «тиха», без зміни дати) → бекап зі звіркою хешів → втрата локальних даних → «новий ПК»
-/// з паролем → відновлення останньої і попередньої версії та одного файлу → ключ відновлення →
-/// підміна байта в хмарі має бути помічена. Кожне відновлення звіряється НЕЗАЛЕЖНО: SHA-256 кожного файлу.
+/// Дані: згенеровані (кирилиця, вкладені теки, порожні файл і тека, дублікат, великі файли на кілька пакетів)
+/// або, з <c>--copy-from</c>, КОПІЇ справжніх тек. Оригінали лише читаються — у тимчасову теку самоперевірки,
+/// без *.exe/*.dll (антивірус при читанні може знищити «підозрілий» оригінал); усе далі — тільки з копіями.
 /// </para>
-/// Наприкінці тека в Google Drive іде в кошик (повернути можна 30 днів), локальні тимчасові файли видаляються;
-/// <c>--keep</c> лишає все. При провалі теж лишає — для розбору. Код виходу: 0 — усе OK, 1 — є провали, 2 — збій.
+/// <para>
+/// Кроки: створення сховища → бекап → швидка і повна перевірка → зміни (у т.ч. «тиха», без зміни дати) →
+/// бекап зі звіркою хешів → втрата локальних даних → «новий ПК» з паролем → відновлення останньої і
+/// попередньої версії та одного файлу → ключ відновлення → чистка → підміна байта в хмарі помічена.
+/// Кожне відновлення звіряється НЕЗАЛЕЖНО: SHA-256 кожного файлу.
+/// </para>
+/// Наприкінці тека в Google Drive іде в кошик (повернути можна 30 днів), тимчасові файли видаляються;
+/// <c>--keep</c> лишає все. При провалі теж лишає — для розбору. Код виходу: 0 — усе OK, 1 — є провали.
 /// </summary>
 internal static class SelfTestCommand
 {
     [DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
 
     public const string DriveFolder = "Skhovok-selftest";
-    const string SourceName = "Тест";
+    const string GeneratedName = "Тест";
+    static readonly string[] NeverCopy = [".exe", ".dll"];
 
     sealed class Report
     {
         public int Fails;
         readonly Stopwatch _total = Stopwatch.StartNew();
-        public void Step(string title) => Console.WriteLine($"{Environment.NewLine}── {title}  [{_total.Elapsed:mm\\:ss}]");
+        public void Step(string title) => Console.WriteLine($"{Environment.NewLine}── {title}  [{_total.Elapsed:hh\\:mm\\:ss}]");
         public void Info(string s) => Console.WriteLine("      " + s);
         public void Check(bool ok, string what)
         {
@@ -52,13 +58,14 @@ internal static class SelfTestCommand
         int sizeMb = 140;
         var si = Array.IndexOf(args, "--size");
         if (si >= 0 && si + 1 < args.Length && int.TryParse(args[si + 1], out var s) && s >= 10) sizeMb = s;
+        var copyFrom = args.Select((a, i) => (a, i)).Where(x => x.a == "--copy-from" && x.i + 1 < args.Length)
+                           .Select(x => args[x.i + 1]).ToList();
 
         var work = Path.Combine(Path.GetTempPath(), $"skhovok-selftest-{DateTime.Now:yyyyMMdd-HHmmss}");
         var r = new Report();
-        bool cleanup = false;
         try
         {
-            cleanup = RunAll(r, work, local, sizeMb, keep);
+            RunAll(r, work, local, sizeMb, copyFrom, keep);
         }
         catch (Exception ex)
         {
@@ -66,25 +73,27 @@ internal static class SelfTestCommand
             Console.WriteLine(ex);
             Log.Write("selftest: збій — " + ex);
         }
-        if (cleanup && !keep && r.Fails == 0)
+        if (!keep && r.Fails == 0)
         {
             try { Directory.Delete(work, true); } catch (IOException) { }
         }
         else Console.WriteLine($"{Environment.NewLine}Тимчасові файли лишено для розбору: {work}");
 
         Console.WriteLine(r.Fails == 0 ? $"{Environment.NewLine}САМОПЕРЕВІРКА ПРОЙДЕНА." : $"{Environment.NewLine}ПРОВАЛІВ: {r.Fails}.");
-        Log.Write($"selftest ({(local ? "локальна тека" : "Google Drive")}, {sizeMb} МБ): " + (r.Fails == 0 ? "OK" : $"провалів {r.Fails}"));
+        var what = copyFrom.Count > 0 ? $"копії {copyFrom.Count} тек" : $"{sizeMb} МБ згенерованих";
+        Log.Write($"selftest ({(local ? "локальна тека" : "Google Drive")}, {what}): " + (r.Fails == 0 ? "OK" : $"провалів {r.Fails}"));
         return r.Fails == 0 ? 0 : 1;
     }
 
     static IStorage OpenStorage(bool local, string work) =>
         local ? new FolderStorage(Path.Combine(work, "сховище")) : StorageLocation.Open(GoogleDriveStorage.Scheme + DriveFolder);
 
-    static bool RunAll(Report r, string work, bool local, int sizeMb, bool keep)
+    static void RunAll(Report r, string work, bool local, int sizeMb, List<string> copyFrom, bool keep)
     {
         var data = Path.Combine(work, "дані");
         var sw = Stopwatch.StartNew();
         var password = "selftest-" + Convert.ToBase64String(RandomNumberGenerator.GetBytes(18));
+        bool generated = copyFrom.Count == 0;
 
         // ── 0. Підготовка ───────────────────────────────────────
         r.Step("Підготовка");
@@ -98,10 +107,27 @@ internal static class SelfTestCommand
             (storage as IDisposable)?.Dispose();
             storage = OpenStorage(local, work);
         }
-        var (total, dupSize) = Generate(data, sizeMb);
+        long total, dupSize = 0;
+        if (generated)
+        {
+            (total, dupSize) = Generate(Path.Combine(data, GeneratedName), sizeMb);
+            r.Info($"Згенеровано {Format.Bytes(total)} тестових даних.");
+        }
+        else
+        {
+            total = 0;
+            foreach (var src0 in copyFrom)
+            {
+                sw.Restart();
+                var (files, bytes, skipped) = CopyTree(src0, Path.Combine(data, Path.GetFileName(Path.TrimEndingDirectorySeparator(src0))));
+                total += bytes;
+                r.Info($"Копія «{src0}»: файлів {files}, {Format.Bytes(bytes)}, пропущено (*.exe/*.dll або зайняті): {skipped} ({sw.Elapsed.TotalSeconds:F0} с). Оригінал лише прочитано.");
+            }
+        }
         var manifest1 = Manifest(data);
-        r.Info($"Згенеровано {manifest1.Count} файлів, {Format.Bytes(total)} (лише тестові дані, не оригінали).");
-        var src = new SourceSetting { Name = SourceName, Path = data, Profile = SourceProfile.Documents };
+        var sources = Directory.GetDirectories(data).Order(StringComparer.Ordinal)
+            .Select(d => new SourceSetting { Name = Path.GetFileName(d), Path = d, Profile = SourceProfile.Documents }).ToList();
+        r.Info($"Джерел: {sources.Count}, файлів {manifest1.Count}, {Format.Bytes(total)}. Далі — лише з копіями.");
 
         // ── 1. Створення сховища ────────────────────────────────
         r.Step("Створення сховища (Argon2id з робочими параметрами)");
@@ -114,11 +140,13 @@ internal static class SelfTestCommand
         var cache = FileCache.InMemory();
         var p1 = new BackupProgress();
         sw.Restart();
-        var s1 = new BackupEngine(repo, cache, p1).Run([src]);
+        var s1 = new BackupEngine(repo, cache, p1).Run(sources);
         var secs = Math.Max(0.001, sw.Elapsed.TotalSeconds);
         r.Check(s1.IsComplete && s1.FileCount == manifest1.Count, $"знімок {s1.Name}: файлів {s1.FileCount}/{manifest1.Count}, помилок {s1.Errors.Count}");
-        r.Info($"Вивантажено {Format.Bytes(s1.UploadedBytes)} за {secs:F1} с — {s1.UploadedBytes / secs / 1e6:F1} МБ/с (з шифруванням).");
-        r.Check(s1.NewBytes <= total - dupSize + 64 * 1024, $"дублікат не залито вдруге: нових даних {Format.Bytes(s1.NewBytes)} при {Format.Bytes(total)} файлів");
+        foreach (var e in s1.Errors.Take(5)) r.Info($"помилка: {e.Path}: {e.Message}");
+        r.Info($"Прочитано {Format.Bytes(total)}, нових даних {Format.Bytes(s1.NewBytes)}, вивантажено {Format.Bytes(s1.UploadedBytes)} " +
+               $"за {secs:F1} с — {s1.UploadedBytes / secs / 1e6:F1} МБ/с (з шифруванням і стисненням).");
+        r.Check(s1.NewBytes <= total - dupSize + 64 * 1024, "однакове не залито вдруге (нових даних не більше, ніж файлів)");
 
         // ── 3. Перевірки ────────────────────────────────────────
         r.Step("Перевірка цілісності сховища");
@@ -133,30 +161,39 @@ internal static class SelfTestCommand
 
         // ── 4. Зміни на «ПК» і бекап зі звіркою хешів ───────────
         r.Step("Зміни на ПК → бекап №2 зі звіркою хешів");
-        File.AppendAllText(Path.Combine(data, "Документи", "Звіт за листопад.txt"), "\nДописано після першого бекапу.\n");
-        File.WriteAllText(Path.Combine(data, "Документи", "Новий документ.txt"), "Цього файлу не було в першому бекапі.\n");
-        File.Delete(Path.Combine(data, "Документи", "Листи", "лист-07.txt"));
-        var quiet = Path.Combine(data, "Фото", "знімок-2.jpg");
+        var nonEmpty = manifest1.Keys.Where(k => new FileInfo(Full(data, k)).Length > 0).Order(StringComparer.Ordinal).ToList();
+        var appended = nonEmpty[0];
+        var deleted = nonEmpty[1];
+        var quietKey = nonEmpty.Skip(2).Where(k => new FileInfo(Full(data, k)).Length >= 4096)
+            .OrderByDescending(k => new FileInfo(Full(data, k)).Length).First();
+        File.AppendAllText(Full(data, appended), "\nДописано самоперевіркою після першого бекапу.\n");
+        File.WriteAllText(Path.Combine(sources[0].Path, "selftest-новий документ.txt"), "Цього файлу не було в першому бекапі.\n");
+        File.Delete(Full(data, deleted));
+        var quiet = Full(data, quietKey);
         var mtime = File.GetLastWriteTimeUtc(quiet);
-        var qb = File.ReadAllBytes(quiet);
-        qb[qb.Length / 2] ^= 0x5A;
-        File.WriteAllBytes(quiet, qb);
+        using (var fs = new FileStream(quiet, FileMode.Open, FileAccess.ReadWrite))
+        {
+            fs.Position = fs.Length / 2;
+            var b = fs.ReadByte();
+            fs.Position = fs.Length / 2;
+            fs.WriteByte((byte)(b ^ 0x5A));
+        }
         File.SetLastWriteTimeUtc(quiet, mtime); // вміст інший, а дата й розмір ті самі
         var manifest2 = Manifest(data);
-        r.Info("Дописано 1 файл, додано 1, видалено 1, ще 1 змінено «тихо» (дата й розмір ті самі).");
+        r.Info($"Дописано: {appended}; додано новий файл; видалено: {deleted}; «тихо» змінено (дата й розмір ті самі): {quietKey}.");
         var p2 = new BackupProgress();
         sw.Restart();
-        var s2 = new BackupEngine(repo, cache, p2) { VerifyHashes = true }.Run([src]);
-        r.Check(s2.IsComplete && s2.FileCount == manifest2.Count, $"знімок {s2.Name}: файлів {s2.FileCount}/{manifest2.Count} ({sw.Elapsed.TotalSeconds:F1} с)");
+        var s2 = new BackupEngine(repo, cache, p2) { VerifyHashes = true }.Run(sources);
+        r.Check(s2.IsComplete && s2.FileCount == manifest2.Count, $"знімок {s2.Name}: файлів {s2.FileCount}/{manifest2.Count} ({sw.Elapsed.TotalSeconds:F1} с; перечитано всі {Format.Bytes(total)})");
         r.Check(p2.SilentChanges == 1, $"звірка хешів знайшла тиху зміну: {p2.SilentChanges} (очікувано 1)");
-        r.Check(s2.UploadedBytes < 12 * 1024 * 1024, $"незмінене не вивантажено вдруге: вивантажено {Format.Bytes(s2.UploadedBytes)}");
+        r.Check(s2.UploadedBytes < 40L * 1024 * 1024, $"незмінене не вивантажено вдруге: вивантажено {Format.Bytes(s2.UploadedBytes)}");
 
         // ── 5. Втрата ───────────────────────────────────────────
-        r.Step("Втрата: локальні дані видалено, сховище відкривається як на новому ПК");
+        r.Step("Втрата: локальні копії видалено, сховище відкривається як на новому ПК");
         repo.Dispose();
         (storage as IDisposable)?.Dispose();
         Directory.Delete(data, true);
-        r.Check(!Directory.Exists(data), "локальної копії більше немає");
+        r.Check(!Directory.Exists(data), "локальних копій більше немає");
         var storage2 = OpenStorage(local, work);
         r.Check(ThrowsOnOpen(storage2, password + "x"), "хибний пароль не відкриває сховище");
         using var repo2 = Repository.OpenWithPassword(storage2, password);
@@ -167,23 +204,16 @@ internal static class SelfTestCommand
         r.Step("Відновлення");
         var latest = Snapshot.Load(repo2, snaps[^1]);
         var prev = Snapshot.Load(repo2, snaps[^2]);
-        var out1 = Path.Combine(work, "відновлено-останнє");
-        sw.Restart();
-        var res1 = new RestoreEngine(repo2, new BackupProgress()).Run(latest, out1);
-        r.Check(res1.Ok, $"остання версія: файлів {res1.Files}, {Format.Bytes(res1.Bytes)}, помилок {res1.Errors.Count} ({sw.Elapsed.TotalSeconds:F1} с)");
-        Compare(r, Manifest(Path.Combine(out1, SourceName)), manifest2, "остання версія = стан ПК перед втратою (SHA-256 кожного файлу)");
-        r.Check(Directory.Exists(Path.Combine(out1, SourceName, "Порожня тека")), "порожня тека відновлена");
-
-        var out2 = Path.Combine(work, "відновлено-попереднє");
-        var res2 = new RestoreEngine(repo2, new BackupProgress()).Run(prev, out2);
-        r.Check(res2.Ok, $"попередня версія: файлів {res2.Files}, помилок {res2.Errors.Count}");
-        Compare(r, Manifest(Path.Combine(out2, SourceName)), manifest1, "відкат: попередня версія = стан першого бекапу (видалений файл є, тиха зміна відкочена)");
+        RestoreAndCompare(r, repo2, latest, Path.Combine(work, "відновлено-останнє"), manifest2,
+            "остання версія = стан перед втратою (SHA-256 кожного файлу)", checkEmptyDir: generated);
+        RestoreAndCompare(r, repo2, prev, Path.Combine(work, "відновлено-попереднє"), manifest1,
+            "відкат: попередня версія = стан першого бекапу (видалений файл є, тиха зміна відкочена)", checkEmptyDir: false);
 
         var out3 = Path.Combine(work, "відновлено-один-файл");
-        const string one = SourceName + "/Документи/Листи/лист-07.txt";
-        var res3 = new RestoreEngine(repo2, new BackupProgress()).Run(prev, out3, one);
-        var oneHash = Hash(Path.Combine(out3, SourceName, "Документи", "Листи", "лист-07.txt"));
-        r.Check(res3.Ok && res3.Files == 1 && oneHash == manifest1["Документи/Листи/лист-07.txt"], "один видалений файл відновлено окремо, вміст збігається");
+        var res3 = new RestoreEngine(repo2, new BackupProgress()).Run(prev, out3, deleted);
+        var oneFile = Full(out3, deleted);
+        r.Check(res3.Ok && res3.Files == 1 && File.Exists(oneFile) && Hash(oneFile) == manifest1[deleted],
+            $"один видалений файл відновлено окремо, SHA-256 збігається: {deleted}");
 
         // ── 7. Ключ відновлення ─────────────────────────────────
         r.Step("Забутий пароль: ключ відновлення");
@@ -201,18 +231,20 @@ internal static class SelfTestCommand
             $"видалено версій {pruned.SnapshotsRemoved}, лишилась найновіша; пакетів видалено {pruned.PacksRemoved}, файлів у сховищі {filesBefore} → {repo2.Storage.List("", recursive: true).Count} ({sw.Elapsed.TotalSeconds:F1} с)");
         var fullAfter = new CheckEngine(repo2, new BackupProgress()).Run(full: true);
         r.Check(fullAfter.Ok, $"після чистки повна перевірка чиста: проблем {fullAfter.Problems.Count}");
-        var out5 = Path.Combine(work, "відновлено-після-чистки");
-        var res5 = new RestoreEngine(repo2, new BackupProgress()).Run(Snapshot.Load(repo2, after[0]), out5);
-        r.Check(res5.Ok, $"після чистки остання версія відновлюється: файлів {res5.Files}, помилок {res5.Errors.Count}");
-        Compare(r, Manifest(Path.Combine(out5, SourceName)), manifest2, "після чистки вміст = стан ПК перед втратою");
+        RestoreAndCompare(r, repo2, Snapshot.Load(repo2, after[0]), Path.Combine(work, "відновлено-після-чистки"), manifest2,
+            "після чистки остання версія відновлюється повністю", checkEmptyDir: false);
 
         // ── 8. Підміна в хмарі ──────────────────────────────────
         r.Step("Підміна одного байта в сховищі має бути помічена");
         var inner = repo2.Checksums.Inner;
-        var pack = inner.List(RepoPaths.Packs, recursive: true).Select(x => RepoPaths.Packs + "/" + x)
-            .OrderByDescending(inner.Size).First();
+        // Блок, на який посилається остання версія, — у найменшому з таких пакетів (менше перезаливати).
+        var target = latest.Entries.Where(e => e.Type == EntryType.File && e.Chunks.Length > 0)
+            .Select(e => (Entry: e, Loc: repo2.Index[e.Chunks[0]]))
+            .OrderBy(x => inner.Size(RepoPaths.Pack(x.Loc.PackId))).First();
+        var pack = RepoPaths.Pack(target.Loc.PackId);
         var pb = inner.ReadAll(pack);
-        pb[pb.Length / 3] ^= 0x01;
+        pb[target.Loc.Offset + 10] ^= 0x01; // усередині зашифрованого блоку → автентичність не пройде
+        r.Info($"Змінено 1 байт у пакеті {target.Loc.PackId} (блок файлу {target.Entry.Path}).");
         inner.WriteAll(pack, pb, overwrite: true); // повз облік сум — як зловмисник або збій носія
         (storage2 as IDisposable)?.Dispose();
         var storage4 = OpenStorage(local, work);
@@ -222,8 +254,10 @@ internal static class SelfTestCommand
             if (!local) r.Check(!q4.Ok, $"швидка перевірка помітила підміну без завантаження (MD5 Google ≠ записаному): проблем {q4.Problems.Count}");
             var f4 = new CheckEngine(repo4, new BackupProgress()).Run(full: true);
             r.Check(!f4.Ok, $"повна перевірка помітила підміну: проблем {f4.Problems.Count}");
-            var res4 = new RestoreEngine(repo4, new BackupProgress()).Run(Snapshot.Load(repo4, snaps[^1]), Path.Combine(work, "відновлено-після-підміни"));
+            var out4 = Path.Combine(work, "відновлено-після-підміни");
+            var res4 = new RestoreEngine(repo4, new BackupProgress()).Run(Snapshot.Load(repo4, snaps[^1]), out4);
             r.Check(!res4.Ok, $"відновлення не віддає криві дані мовчки: помилок {res4.Errors.Count}");
+            TryDelete(out4);
         }
 
         // ── 9. Прибирання ───────────────────────────────────────
@@ -234,13 +268,73 @@ internal static class SelfTestCommand
             else { g.TrashWholeStorage(); r.Info($"Тека «{DriveFolder}» перенесена в кошик Google Drive."); }
         }
         (storage4 as IDisposable)?.Dispose();
-        return true;
+    }
+
+    static string Full(string root, string key) => Path.Combine(root, key.Replace('/', Path.DirectorySeparatorChar));
+
+    static void TryDelete(string dir)
+    {
+        try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    /// <summary>Відновити знімок, звірити SHA-256 кожного файлу з очікуваним і одразу прибрати — щоб не тримати гігабайти.</summary>
+    static void RestoreAndCompare(Report r, Repository repo, Snapshot snap, string outDir, Dictionary<string, string> expected, string what, bool checkEmptyDir)
+    {
+        var sw = Stopwatch.StartNew();
+        var res = new RestoreEngine(repo, new BackupProgress()).Run(snap, outDir);
+        var secs = Math.Max(0.001, sw.Elapsed.TotalSeconds);
+        r.Check(res.Ok, $"відновлено {snap.Name}: файлів {res.Files}, {Format.Bytes(res.Bytes)} за {secs:F1} с ({res.Bytes / secs / 1e6:F1} МБ/с), помилок {res.Errors.Count}");
+        foreach (var e in res.Errors.Take(5)) r.Info($"помилка: {e.Path}: {e.Message}");
+        Compare(r, Manifest(outDir), expected, what);
+        if (checkEmptyDir) r.Check(Directory.Exists(Path.Combine(outDir, GeneratedName, "Порожня тека")), "порожня тека відновлена");
+        if (r.Fails == 0) TryDelete(outDir);
     }
 
     static bool ThrowsOnOpen(IStorage st, string password)
     {
         try { using var _ = Repository.OpenWithPassword(st, password); return false; }
         catch (Exception) { return true; }
+    }
+
+    /// <summary>
+    /// Копія теки: оригінал лише ЧИТАЄТЬСЯ (і файли, відкриті іншими програмами, — ReadWrite-доступ на читання),
+    /// дата зміни зберігається. *.exe/*.dll не копіюються: антивірус при читанні може знищити оригінал.
+    /// </summary>
+    static (int Files, long Bytes, int Skipped) CopyTree(string from, string to)
+    {
+        var root = Path.GetFullPath(from);
+        if (!Directory.Exists(root)) throw new DirectoryNotFoundException("Немає теки: " + root);
+        int files = 0, skipped = 0;
+        long bytes = 0;
+        var opts = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+        foreach (var dir in Directory.EnumerateDirectories(root, "*", opts))
+            Directory.CreateDirectory(Path.Combine(to, Path.GetRelativePath(root, dir)));
+        Directory.CreateDirectory(to);
+        foreach (var file in Directory.EnumerateFiles(root, "*", opts))
+        {
+            if (NeverCopy.Contains(Path.GetExtension(file), StringComparer.OrdinalIgnoreCase)) { skipped++; continue; }
+            var dest = Path.Combine(to, Path.GetRelativePath(root, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            try
+            {
+                using (var src = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 20))
+                using (var dst = new FileStream(dest, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 20))
+                {
+                    src.CopyTo(dst);
+                    bytes += dst.Length;
+                }
+                File.SetLastWriteTimeUtc(dest, File.GetLastWriteTimeUtc(file));
+                files++;
+            }
+            catch (IOException ex)
+            {
+                // Файл тримає інша програма без права читання — у копію не потрапляє; кажемо вголос, не ковтаємо.
+                if (File.Exists(dest)) File.Delete(dest);
+                skipped++;
+                Console.WriteLine($"      не скопійовано (зайнятий): {Path.GetRelativePath(root, file)} — {ex.Message}");
+            }
+        }
+        return (files, bytes, skipped);
     }
 
     /// <summary>Тестове дерево. Повертає загальний розмір і розмір дубліката.</summary>
