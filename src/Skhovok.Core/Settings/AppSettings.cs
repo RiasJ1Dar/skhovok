@@ -24,18 +24,67 @@ public sealed class SourceSetting
     public List<string> ExtraExcludes { get; set; } = [];
 }
 
+/// <summary>
+/// За замовчуванням — дві версії: найновіша за цей тиждень і за попередній (щоб було куди відкотитися).
+/// Більше історії — збільшити «щотижневих» або додати «щомісячні» у вкладці «Обслуговування».
+/// </summary>
 public sealed class RetentionPolicy
 {
-    public int KeepLast { get; set; } = 3;
-    public int KeepDaily { get; set; } = 7;
-    public int KeepWeekly { get; set; } = 4;
-    public int KeepMonthly { get; set; } = 6;
+    public int KeepLast { get; set; } = 1;
+    public int KeepDaily { get; set; }
+    public int KeepWeekly { get; set; } = 2;
+    public int KeepMonthly { get; set; }
 }
 
 public sealed class ScheduleSetting
 {
     public bool Enabled { get; set; }
     public string Time { get; set; } = "21:00";
+    /// <summary>День тижневого бекапу; null — щодня.</summary>
+    public DayOfWeek? Day { get; set; } = DayOfWeek.Sunday;
+    /// <summary>
+    /// Бекап за розкладом перечитує ВСІ файли і звіряє їхні хеші (Купина-512), а не вірить даті зміни:
+    /// так ловиться і вміст, змінений без зміни дати. Незмінені блоки однаково не заливаються вдруге.
+    /// </summary>
+    public bool VerifyHashes { get; set; } = true;
+
+    public TimeOnly At => TimeOnly.TryParse(Time, System.Globalization.CultureInfo.InvariantCulture, out var t) ? t : new TimeOnly(21, 0);
+
+    /// <summary>Останній призначений момент бекапу, не пізніший за <paramref name="nowLocal"/> (місцевий час).</summary>
+    public DateTime LastSlot(DateTime nowLocal)
+    {
+        var slot = nowLocal.Date.Add(At.ToTimeSpan());
+        if (Day is { } d) slot = slot.AddDays(-(((int)nowLocal.DayOfWeek - (int)d + 7) % 7));
+        if (slot > nowLocal) slot = slot.AddDays(Day is null ? -1 : -7);
+        return slot;
+    }
+
+    /// <summary>
+    /// Чи прострочено бекап: після останнього призначеного моменту вдалого бекапу ще не було.
+    /// Хвилина запасу — Планувальник може запустити задачу на мить раніше.
+    /// </summary>
+    public bool BackupDue(DateTime? lastOkLocal, DateTime nowLocal) =>
+        lastOkLocal is not { } last || last < LastSlot(nowLocal.AddMinutes(1));
+
+    public string Describe() =>
+        (Day is { } d ? $"щотижня, {UkrainianDay(d)}" : "щодня") + $" о {At.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture)}";
+
+    public static string UkrainianDay(DayOfWeek d) => d switch
+    {
+        DayOfWeek.Monday => "у понеділок",
+        DayOfWeek.Tuesday => "у вівторок",
+        DayOfWeek.Wednesday => "у середу",
+        DayOfWeek.Thursday => "у четвер",
+        DayOfWeek.Friday => "у п'ятницю",
+        DayOfWeek.Saturday => "у суботу",
+        _ => "у неділю",
+    };
+    /// <summary>Раз на скільки днів бекап за розкладом робить ПОВНУ перевірку замість швидкої (0 — ніколи).</summary>
+    public int FullCheckDays { get; set; } = 7;
+
+    /// <summary>Чи пора робити повну перевірку. Запас 2 год — щоб щотижневий запуск о ту саму годину не з'їжджав на день.</summary>
+    public bool FullCheckDue(DateTime? lastFullUtc, DateTime nowUtc) =>
+        FullCheckDays > 0 && (lastFullUtc is not { } last || nowUtc - last >= TimeSpan.FromDays(FullCheckDays) - TimeSpan.FromHours(2));
 }
 
 /// <summary>Налаштування програми. Копія (без локальних шляхів до сховища) зберігається зашифрованою в самому сховищі.</summary>

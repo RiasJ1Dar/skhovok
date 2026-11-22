@@ -5,13 +5,18 @@ using System.Text;
 namespace Skhovok.App;
 
 /// <summary>
-/// Щоденний бекап через Планувальник завдань Windows. Задача створюється від поточного користувача,
+/// Бекап через Планувальник завдань Windows. Задача створюється від поточного користувача,
 /// без прав адміністратора, і запускається лише коли він увійшов у систему (потрібно для ключа DPAPI).
-/// «Запустити, щойно стане можливо» — якщо ПК був вимкнений у призначений час, бекап зробиться після ввімкнення.
+/// <para>
+/// Самі дні (щодня чи раз на тиждень) вирішує програма: задача смикає <c>backup --scheduled --if-due</c>
+/// щодня у вказаний час, далі кожні 2 години і через 5 хв після входу в Windows, а бекап робиться,
+/// лише якщо після призначеного моменту вдалого ще не було. Тож пропущений (ПК вимкнений, немає мережі,
+/// збій) доганяється при першій же можливості, а зайві запуски закінчуються за мить, без мережі.
+/// </para>
 /// </summary>
 public static class Scheduler
 {
-    public const string TaskName = "Skhovok Daily Backup";
+    public const string TaskName = "Skhovok Daily Backup"; // ім'я не міняти: за ним задачу прибирає інсталятор
 
     public static void Enable(TimeOnly at)
     {
@@ -21,13 +26,19 @@ public static class Scheduler
         var xml = $"""
             <?xml version="1.0" encoding="UTF-16"?>
             <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-              <RegistrationInfo><Description>Сховок: щоденний зашифрований бекап</Description></RegistrationInfo>
+              <RegistrationInfo><Description>Сховок: зашифрований бекап за розкладом; прострочений доганяється при першій можливості</Description></RegistrationInfo>
               <Triggers>
                 <CalendarTrigger>
                   <StartBoundary>{start}</StartBoundary>
                   <Enabled>true</Enabled>
+                  <Repetition><Interval>PT2H</Interval><Duration>P1D</Duration><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
                   <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>
                 </CalendarTrigger>
+                <LogonTrigger>
+                  <Enabled>true</Enabled>
+                  <UserId>{SecurityElement.Escape(user)}</UserId>
+                  <Delay>PT5M</Delay>
+                </LogonTrigger>
               </Triggers>
               <Principals>
                 <Principal id="Author">
@@ -48,7 +59,7 @@ public static class Scheduler
               <Actions Context="Author">
                 <Exec>
                   <Command>{SecurityElement.Escape(exe)}</Command>
-                  <Arguments>backup --scheduled</Arguments>
+                  <Arguments>backup --scheduled --if-due</Arguments>
                 </Exec>
               </Actions>
             </Task>
@@ -65,6 +76,9 @@ public static class Scheduler
     }
 
     public static bool IsEnabled() => TryRun(out _, "/Query", "/TN", TaskName);
+
+    /// <summary>Задачу створила стара версія (щоденний бекап без <c>--if-due</c> і без запуску при вході) — перестворити.</summary>
+    public static bool IsOutdated() => TryRun(out var xml, "/Query", "/TN", TaskName, "/XML") && !xml.Contains("--if-due", StringComparison.Ordinal);
 
     public static string Describe()
     {

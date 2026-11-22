@@ -15,21 +15,43 @@ namespace Skhovok.Core.Repo;
 public sealed class PackWriter
 {
     public const int TargetSize = 64 * 1024 * 1024;
+    /// <summary>
+    /// Скільки пакетів вивантажується одночасно. Поки пакет іде в хмару, решта потоків шифрує наступний;
+    /// кілька з'єднань ховають затримку між частинами resumable upload. Пам'ять — до (N+1)×64 МіБ.
+    /// </summary>
+    public const int DefaultParallelUploads = 3;
     private static readonly byte[] EndMagic = "SKPE"u8.ToArray();
 
     private readonly Repository _repo;
     private readonly object _lock = new();
+    private readonly int _parallel;
+    private readonly SemaphoreSlim _slots;
     private MemoryStream _buf = new();
     private List<(ChunkId Id, long Offset, int Length, int Raw)> _entries = [];
     /// <summary>Усі блоки, додані цим запуском (і ще в буфері, і вже записані).</summary>
     private readonly HashSet<ChunkId> _pending = [];
     private readonly List<(ChunkId, BlobLocation)> _written = [];
+    /// <summary>Буфер повний і чекає вільного місця на вивантаження — решта потоків не нарощує його далі.</summary>
+    private bool _flushing;
+    private Exception? _failure;
 
     public long PacksWritten { get; private set; }
     public long BytesWritten { get; private set; }
     public event Action<long>? PackUploaded;
 
-    public PackWriter(Repository repo) => _repo = repo;
+    private readonly int _targetSize = TargetSize;
+
+    public PackWriter(Repository repo, int parallelUploads = DefaultParallelUploads)
+    {
+        _repo = repo;
+        _parallel = Math.Max(1, parallelUploads);
+        _slots = new SemaphoreSlim(_parallel, _parallel);
+    }
+
+    /// <summary>Для перевірок: маленькі пакети, щоб паралельне вивантаження проявилось без сотень мегабайтів.</summary>
+    internal PackWriter(Repository repo, int parallelUploads, int targetSize) : this(repo, parallelUploads) => _targetSize = targetSize;
+
+    private sealed record SealedPack(string Id, byte[] Buffer, int Length, List<(ChunkId, BlobLocation)> Blobs);
 
     /// <summary>Чи блок уже є в сховищі або в пакетах цього запуску (тоді шифрувати його вдруге не треба).</summary>
     public bool Contains(ChunkId id)
@@ -38,9 +60,15 @@ public sealed class PackWriter
         lock (_lock) return _pending.Contains(id);
     }
 
-    /// <summary>Додати блок. Стиснення і шифрування — поза замком (паралельно), запис у пакет — під замком.</summary>
+    /// <summary>
+    /// Додати блок. Стиснення і шифрування — поза замком (паралельно), дописування в буфер — під замком,
+    /// вивантаження повного пакета — знову поза замком, тим потоком, що його заповнив.
+    /// Збій вивантаження (після всіх повторів сховища) — <see cref="PackUploadException"/>: це не помилка
+    /// окремого файлу, а неможливість писати в сховище взагалі.
+    /// </summary>
     public bool Add(ChunkId id, ReadOnlySpan<byte> raw)
     {
+        ThrowIfFailed();
         lock (_lock)
         {
             if (_repo.Index.ContainsKey(id) || !_pending.Add(id)) return false;
@@ -55,26 +83,94 @@ public sealed class PackWriter
             lock (_lock) _pending.Remove(id);
             throw;
         }
+        bool flush;
         lock (_lock)
         {
+            // Повний буфер уже чекає місця на вивантаження — чекаємо й ми, інакше пам'ять росте без меж.
+            while (_flushing && _failure is null) Monitor.Wait(_lock);
+            if (_failure is not null) throw new PackUploadException(_failure);
             _entries.Add((id, _buf.Position, sealedData.Length, raw.Length));
             _buf.Write(sealedData);
-            if (_buf.Length >= TargetSize) FlushLocked();
+            flush = _buf.Length >= _targetSize;
+            if (flush) _flushing = true;
+        }
+        if (flush)
+        {
+            _slots.Wait();
+            SealedPack pack;
+            lock (_lock)
+            {
+                pack = SealLocked();
+                _flushing = false;
+                Monitor.PulseAll(_lock);
+            }
+            Upload(pack);
+            ThrowIfFailed();
         }
         return true;
     }
 
-    /// <summary>Записати незавершений пакет. Повертає всі блоки, записані цим екземпляром (для індексу).</summary>
+    /// <summary>Записати незавершений пакет і дочекатися всіх вивантажень. Повертає всі блоки, записані цим екземпляром (для індексу).</summary>
     public IReadOnlyList<(ChunkId Id, BlobLocation Location)> Finish()
     {
+        _slots.Wait();
+        SealedPack? last = null;
         lock (_lock)
         {
-            if (_entries.Count > 0) FlushLocked();
-            return _written.ToList();
+            if (_entries.Count > 0 && _failure is null) last = SealLocked();
         }
+        if (last is not null) Upload(last);
+        else _slots.Release();
+        var written = Drain();
+        ThrowIfFailed();
+        return written;
     }
 
-    private void FlushLocked()
+    /// <summary>
+    /// Дочекатися вивантажень, що ще йдуть, і повернути все, що встигло записатись, — і після збою теж:
+    /// залите треба проіндексувати, щоб наступний запуск не заливав його вдруге.
+    /// </summary>
+    public IReadOnlyList<(ChunkId Id, BlobLocation Location)> Drain()
+    {
+        for (int i = 0; i < _parallel; i++) _slots.Wait();
+        _slots.Release(_parallel);
+        lock (_lock) return _written.ToList();
+    }
+
+    private void ThrowIfFailed()
+    {
+        var f = Volatile.Read(ref _failure);
+        if (f is not null) throw new PackUploadException(f);
+    }
+
+    /// <summary>Вивантажити запечатаний пакет. Викликається з зайнятим місцем у <see cref="_slots"/> і звільняє його.</summary>
+    private void Upload(SealedPack pack)
+    {
+        try
+        {
+            if (Volatile.Read(ref _failure) is not null) return;
+            _repo.Storage.WriteAll(RepoPaths.Pack(pack.Id), pack.Buffer.AsSpan(0, pack.Length));
+            lock (_lock)
+            {
+                PacksWritten++;
+                BytesWritten += pack.Length;
+                _written.AddRange(pack.Blobs);
+            }
+            PackUploaded?.Invoke(pack.Length);
+        }
+        catch (Exception ex)
+        {
+            // Не ковтаємо: перший збій запам'ятовується, і далі кожен Add/Finish кидає PackUploadException.
+            lock (_lock)
+            {
+                _failure ??= ex;
+                Monitor.PulseAll(_lock);
+            }
+        }
+        finally { _slots.Release(); }
+    }
+
+    private SealedPack SealLocked()
     {
         var packId = RepoPaths.NewId();
         var header = new MemoryStream();
@@ -97,17 +193,11 @@ public sealed class PackWriter
         EndMagic.CopyTo(tail[4..]);
         _buf.Write(tail);
 
-        var bytes = _buf.GetBuffer().AsSpan(0, (int)_buf.Length);
-        _repo.Storage.WriteAll(RepoPaths.Pack(packId), bytes);
-        PacksWritten++;
-        BytesWritten += bytes.Length;
-        foreach (var e in _entries)
-        {
-            _written.Add((e.Id, new BlobLocation(packId, e.Offset, e.Length, e.Raw)));
-        }
-        PackUploaded?.Invoke(bytes.Length);
+        var blobs = _entries.Select(e => (e.Id, new BlobLocation(packId, e.Offset, e.Length, e.Raw))).ToList();
+        var pack = new SealedPack(packId, _buf.GetBuffer(), (int)_buf.Length, blobs);
         _buf = new MemoryStream();
         _entries = [];
+        return pack;
     }
 
     /// <summary>Прочитати заголовок пакета (для перевірки і відбудови індексу).</summary>
@@ -136,6 +226,13 @@ public sealed class PackWriter
 
     public static string PackIdFromPath(string relPath) => Path.GetFileNameWithoutExtension(relPath);
 }
+
+/// <summary>
+/// Пакет не записався в сховище навіть після повторів. Навмисно НЕ <see cref="IOException"/>: бекап ловить
+/// IOException як помилку окремого файлу, а тут зламане саме сховище — бекап має зупинитись.
+/// </summary>
+public sealed class PackUploadException(Exception inner)
+    : Exception("Не вдалося записати пакет у сховище: " + inner.Message, inner);
 
 /// <summary>
 /// Під час відновлення блоки одного пакета читаються підряд. Google Drive для ПК однаково

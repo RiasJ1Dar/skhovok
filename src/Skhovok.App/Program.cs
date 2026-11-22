@@ -59,8 +59,10 @@ static class Program
     [DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
 
     /// <summary>
-    /// Режим без вікна: <c>Skhovok.exe backup [--scheduled]</c>, <c>Skhovok.exe check [--full]</c>.
+    /// Режим без вікна: <c>Skhovok.exe backup [--scheduled] [--if-due]</c>, <c>Skhovok.exe check [--full]</c>.
     /// Потрібен збережений на ПК ключ (галочка «пам'ятати ключ»). Результат — у журналі і коді виходу.
+    /// <c>--if-due</c> — бекап лише якщо після призначеного моменту (напр. неділя 21:00) вдалого ще не було:
+    /// так Планувальник може смикати програму щодня і при вході в Windows, а прострочений бекап доганяється.
     /// </summary>
     static int RunCommand(string[] args)
     {
@@ -69,6 +71,17 @@ static class Program
         try
         {
             var local = LocalState.Load();
+            if (args[0] == "backup" && args.Contains("--if-due"))
+            {
+                var sched = (LocalState.LoadSettings() ?? new()).Schedule;
+                var last = local.LastBackupOk()?.ToLocalTime();
+                if (!sched.BackupDue(last, DateTime.Now))
+                {
+                    Say($"Бекап не прострочено: останній вдалий {last:dd.MM.yyyy HH:mm}, розклад — {sched.Describe()}.");
+                    return 0;
+                }
+                Log.Write($"Бекап прострочено (останній вдалий: {(last is { } l ? l.ToString("dd.MM.yyyy HH:mm") : "не було")}; розклад — {sched.Describe()}) — запускаю.");
+            }
             using var session = Session.TryResume(local)
                 ?? throw new InvalidOperationException("Сховище не налаштоване або ключ не збережено на цьому ПК. Відкрийте Сховок і увійдіть з галочкою «Пам'ятати ключ».");
             var p = new BackupProgress();

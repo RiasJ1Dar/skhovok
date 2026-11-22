@@ -7,6 +7,8 @@ if (args.Length >= 3 && args[0] == "--real") return RealData.Run(args[1], args[2
 var only = args.Length > 0 ? args[0] : null;
 var checks = CryptoChecks.All()
     .Concat(RepoChecks.All())
+    .Concat(PackChecks.All())
+    .Concat(ScheduleChecks.All())
     .Concat(GDriveChecks.All())
     .Where(c => only is null || c.Name.Contains(only, StringComparison.OrdinalIgnoreCase))
     .ToList();

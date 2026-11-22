@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
 using Skhovok.Core.Crypto;
 using Skhovok.Core.Repo;
 using Skhovok.Core.Settings;
@@ -9,6 +10,8 @@ namespace Skhovok.Core.Backup;
 public sealed class BackupProgress
 {
     public long FilesTotal, FilesDone, BytesTotal, BytesDone, BytesNew, BytesUploaded, Errors, FromCache;
+    /// <summary>Звірка хешів: файлів перечитано попри незмінну дату; із них вміст справді змінився.</summary>
+    public long Rehashed, SilentChanges;
     public volatile string Phase = "";
     public volatile string CurrentFile = "";
     public readonly ConcurrentQueue<string> Log = new();
@@ -23,6 +26,12 @@ public sealed class BackupProgress
 public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgress progress)
 {
     private sealed record Item(SourceSetting Source, string FullPath, string RelPath, bool IsDir, long Size, DateTime Modified, DateTime Created, FileAttributes Attrs);
+
+    /// <summary>
+    /// Перечитати й перехешувати КОЖЕН файл, а не вірити розміру й даті зміни з кешу.
+    /// Вміст, змінений без зміни дати, потрапить у знімок, а в журнал — окремим рядком.
+    /// </summary>
+    public bool VerifyHashes { get; init; }
 
     public Snapshot Run(IReadOnlyList<SourceSetting> sources, int threads = 0, CancellationToken ct = default)
     {
@@ -59,6 +68,7 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
             entries.Add(new SnapshotEntry { Type = EntryType.Directory, Path = d.RelPath, ModifiedUtc = d.Modified, CreatedUtc = d.Created, Attributes = d.Attrs });
 
         bool cancelled = false;
+        PackUploadException? uploadFailure = null;
         try
         {
             Parallel.ForEach(
@@ -85,14 +95,30 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
         {
             cancelled = true;
         }
+        catch (AggregateException ae) when (ae.InnerExceptions.Any(e => e is PackUploadException))
+        {
+            uploadFailure = ae.InnerExceptions.OfType<PackUploadException>().First();
+        }
 
-        // Навіть при скасуванні записуємо індекс уже залитих пакетів — щоб наступний запуск їх не повторював.
+        // Навіть при скасуванні чи збої запису індексуємо вже залиті пакети — щоб наступний запуск їх не повторював.
         progress.Phase = "Запис індексу";
-        var written = writer.Finish();
+        IReadOnlyList<(ChunkId Id, BlobLocation Location)> written;
+        if (uploadFailure is null)
+        {
+            try { written = writer.Finish(); }
+            catch (PackUploadException ex) { uploadFailure = ex; written = writer.Drain(); }
+        }
+        else written = writer.Drain();
         if (written.Count > 0)
         {
             IndexFile.Write(repo, written);
             foreach (var (id, loc) in written) repo.Index[id] = loc;
+        }
+        if (uploadFailure is not null)
+        {
+            progress.Info($"ПОМИЛКА запису в сховище: {uploadFailure.InnerException?.Message}. Залите збережено в індексі, знімок НЕ створено.");
+            cache.Save();
+            ExceptionDispatchInfo.Throw(uploadFailure);
         }
         if (cancelled)
         {
@@ -119,6 +145,9 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
         snap.Save(repo);
         cache.RetainOnly(seen.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase));
         cache.Save();
+        if (VerifyHashes)
+            progress.Info($"Звірка хешів: перечитано незмінених за датою файлів {Interlocked.Read(ref progress.Rehashed):N0}, " +
+                          $"із них вміст змінився без зміни дати — {Interlocked.Read(ref progress.SilentChanges):N0}.");
         progress.Phase = snap.IsComplete ? "Готово" : "Готово з помилками";
         progress.Info($"Знімок {snap.Name}: {snap.FileCount:N0} файлів, нових даних {Format.Bytes(snap.NewBytes)}, записано {Format.Bytes(snap.UploadedBytes)}, помилок {snap.Errors.Count}.");
         return snap;
@@ -166,8 +195,9 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
 
     private SnapshotEntry BackupFile(Item item, PackWriter writer)
     {
-        // Незмінений файл, усі блоки якого вже в сховищі — не читаємо.
-        if (cache.TryGet(item.FullPath, item.Size, item.Modified.Ticks, out var cached) && cached.Chunks.All(writer.Contains))
+        // Незмінений файл, усі блоки якого вже в сховищі — не читаємо (крім режиму звірки хешів).
+        var known = cache.TryGet(item.FullPath, item.Size, item.Modified.Ticks, out var cached);
+        if (known && !VerifyHashes && cached.Chunks.All(writer.Contains))
         {
             Interlocked.Add(ref progress.BytesDone, item.Size);
             Interlocked.Increment(ref progress.FromCache);
@@ -179,6 +209,15 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
             try
             {
                 var (hash, chunks, size, modified) = ReadAndStore(item, writer);
+                if (known)
+                {
+                    Interlocked.Increment(ref progress.Rehashed);
+                    if (size == cached.Size && modified.Ticks == cached.ModifiedTicks && !hash.AsSpan().SequenceEqual(cached.Kupyna512))
+                    {
+                        Interlocked.Increment(ref progress.SilentChanges);
+                        progress.Info($"Вміст змінився без зміни дати (новий хеш, збережено нову версію): {item.RelPath}");
+                    }
+                }
                 cache.Set(item.FullPath, new FileCache.Entry(size, modified.Ticks, hash, chunks));
                 return Entry(item with { Size = size, Modified = modified }, hash, chunks);
             }

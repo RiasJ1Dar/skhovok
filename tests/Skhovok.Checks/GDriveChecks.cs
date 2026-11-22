@@ -18,6 +18,22 @@ public static class GDriveChecks
         yield return ("Google Drive API: великий файл частинами, обрив посеред — докачка; 503 і 401 — повтор", Resilience);
         yield return ("Google Drive API: сервер зберіг не те — запис провалюється (MD5 Google)", CorruptUploadDetected);
         yield return ("Google Drive API: бекап → відновлення; підміну в хмарі ловить швидка перевірка за MD5 сервера", RepositoryOnDrive);
+        yield return ("Google Drive API: одночасні записи — кожна тека створюється раз, усі файли на місці", ConcurrentWrites);
+    }
+
+    static void ConcurrentWrites()
+    {
+        var d = new FakeDrive();
+        using var s = Open(d);
+        // 48 файлів у 4 нових теках з 6 потоків — гонка за створення тек (packs, packs/0x).
+        var files = Enumerable.Range(0, 48).Select(i => ($"packs/0{i % 4}/pack-{i:D2}.pack", RandomNumberGenerator.GetBytes(2000 + i))).ToList();
+        Parallel.ForEach(files, new ParallelOptions { MaxDegreeOfParallelism = 6 }, f => s.WriteAll(f.Item1, f.Item2));
+        Assert.Equal(6, d.FoldersCreated, "теки: Skhovok, packs і 4 підтеки — кожна рівно раз");
+        Assert.Equal(48, d.FileCount, "усі файли в хмарі");
+        using var fresh = Open(d); // «інший ПК» — бачить те саме з сервера
+        foreach (var (path, data) in files)
+            Assert.True(fresh.ReadAll(path).AsSpan().SequenceEqual(data), "файл читається байт у байт: " + path);
+        Assert.Equal(48, fresh.List("packs", recursive: true).Count, "перелік із сервера — 48");
     }
 
     static GoogleDriveStorage Open(FakeDrive d, IAccessTokenSource? t = null) =>

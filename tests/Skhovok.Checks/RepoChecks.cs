@@ -23,6 +23,7 @@ public static class RepoChecks
         yield return ("Великий файл: зміна в середині заливає лише кілька блоків", LargeFileDedup);
         yield return ("Винятки профілю «Код» і власні шаблони", ExclusionsWork);
         yield return ("Початкові теки — з локального файлу: лише наявні, %змінні% розкриваються", DefaultSourcesFile);
+        yield return ("Розклад: повна перевірка раз на N днів, 0 — ніколи", FullCheckSchedule);
         yield return ("Недоступне джерело — помилка у знімку, не тиша", MissingSourceReported);
         yield return ("Перевірка: повна знаходить зіпсований пакет", CheckFindsCorruption);
         yield return ("SHA256SUMS/MD5SUMS: усі файли сховища, стандартний формат, зміна і пропажа помічаються", StorageSums);
@@ -261,6 +262,23 @@ public static class RepoChecks
             var quick = new CheckEngine(repo, new BackupProgress()).Run(full: false);
             Assert.True(quick.Problems.Any(p => p.Contains(Path.GetFileName(snapFile)) && p.Contains("немає")), "зниклий файл помічено швидкою перевіркою");
         }
+    }
+
+    static void FullCheckSchedule()
+    {
+        var now = new DateTime(2026, 11, 22, 21, 5, 0, DateTimeKind.Utc);
+        var week = new ScheduleSetting { FullCheckDays = 7 };
+        Assert.Equal(7, new ScheduleSetting().FullCheckDays, "за замовчуванням — раз на тиждень");
+        Assert.True(week.FullCheckDue(null, now), "ще не було — робити одразу");
+        Assert.True(!week.FullCheckDue(now.AddDays(-1), now), "день тому — рано");
+        Assert.True(!week.FullCheckDue(now.AddDays(-6), now), "6 днів — рано");
+        Assert.True(week.FullCheckDue(now.AddDays(-7), now), "рівно тиждень — пора");
+        // Бекап о 21:00, а минулого тижня перевірка скінчилась о 21:50 — не відкладати ще на добу.
+        Assert.True(week.FullCheckDue(now.AddDays(-7).AddMinutes(45), now), "тиждень без 45 хв — теж пора");
+        Assert.True(!new ScheduleSetting { FullCheckDays = 0 }.FullCheckDue(null, now), "0 — ніколи");
+        var round = AppSettings.Parse(new AppSettings { Schedule = new ScheduleSetting { FullCheckDays = 3 } }.Serialize());
+        Assert.Equal(3, round.Schedule.FullCheckDays, "зберігається в налаштуваннях");
+        Assert.Equal(7, AppSettings.Parse("{\"Schedule\":{\"Enabled\":true}}"u8.ToArray()).Schedule.FullCheckDays, "старі налаштування — 7");
     }
 
     static void DefaultSourcesFile()

@@ -18,6 +18,15 @@ public sealed class LocalState
     public string LastRunKind { get; set; } = "";
     public bool LastRunOk { get; set; }
     public string LastRunSummary { get; set; } = "";
+    /// <summary>Коли востаннє ДОВЕДЕНО до кінця повну перевірку — окремо для кожного сховища (ключ — RepoId).</summary>
+    public Dictionary<string, DateTime> LastFullCheckUtc { get; set; } = [];
+    public DateTime? LastFullCheck(string repoId) => LastFullCheckUtc.TryGetValue(repoId, out var t) ? t : null;
+    /// <summary>
+    /// Коли востаннє бекап дійшов до знімка — для кожного місця сховища (ключ — RepoPath).
+    /// За ключем-шляхом, а не RepoId: «чи прострочено» перевіряється ДО відкриття сховища, без мережі.
+    /// </summary>
+    public Dictionary<string, DateTime> LastBackupOkUtc { get; set; } = [];
+    public DateTime? LastBackupOk() => LastBackupOkUtc.TryGetValue(RepoPath, out var t) ? t : null;
 
     /// <summary>SKHOVOK_HOME — для перевірок: ізольований стан, справжні налаштування користувача не зачіпаються.</summary>
     public static readonly string Dir = Environment.GetEnvironmentVariable("SKHOVOK_HOME") is { Length: > 0 } home
@@ -186,6 +195,13 @@ public sealed class Session : IDisposable
         finally { _mutex.ReleaseMutex(); }
     }
 
+    /// <summary>Повну перевірку доведено до кінця (знайдені проблеми — у журналі; повторювати щодня не треба).</summary>
+    void MarkFullCheck()
+    {
+        Local.LastFullCheckUtc[Repo.Config.RepoId] = DateTime.UtcNow;
+        Local.Save();
+    }
+
     void Remember(string kind, bool ok, string summary)
     {
         Local.LastRunUtc = DateTime.UtcNow;
@@ -204,20 +220,28 @@ public sealed class Session : IDisposable
             {
                 Repo.ReloadIndex(); // інший ПК міг дописати своє
                 var cache = FileCache.Load(LocalState.CachePath(Repo.Config.RepoId));
-                var snap = new BackupEngine(Repo, cache, p).Run(Settings.Sources, Settings.Threads, ct);
+                var verify = scheduled && Settings.Schedule.VerifyHashes;
+                var snap = new BackupEngine(Repo, cache, p) { VerifyHashes = verify }.Run(Settings.Sources, Settings.Threads, ct);
+                Local.LastBackupOkUtc[Local.RepoPath] = snap.TimeUtc; // знімок є — прострочки немає (помилки окремих файлів — у журналі)
+                Local.Save();
                 SaveSettingsToRepo();
                 try { CopyProgramToRepo(p); }
                 catch (IOException ex) { p.Info("Не вдалося скопіювати програму в сховище: " + ex.Message); Log.Write("Копія програми: " + ex.Message); }
                 Repo.Checksums.Flush(); // налаштування і копія програми — теж у SHA256SUMS
                 var summary = $"знімок {snap.Name}: файлів {snap.FileCount:N0}, нових {Format.Bytes(snap.NewBytes)}, помилок {snap.Errors.Count}";
+                if (verify) summary += $"; хеші звірено, змінено без зміни дати: {Interlocked.Read(ref p.SilentChanges):N0}";
                 var ok = snap.IsComplete;
                 if (scheduled)
                 {
                     var pr = new PruneEngine(Repo, p).Run(Settings.Retention, allowRepack: false, ct: ct);
                     p.Info($"Автоматична чистка: видалено знімків {pr.SnapshotsRemoved}, пакетів {pr.PacksRemoved}.");
                     // Після кожного бекапу за розкладом — швидка перевірка: чи все записане справді лежить у сховищі.
-                    var chk = new CheckEngine(Repo, p).Run(full: false, ct);
-                    summary += chk.Ok ? "; швидка перевірка OK" : $"; ПЕРЕВІРКА: проблем {chk.Problems.Count}";
+                    // Раз на Schedule.FullCheckDays днів — повна: SHA-256 кожного файлу і розшифровка кожного блоку.
+                    var full = Settings.Schedule.FullCheckDue(Local.LastFullCheck(Repo.Config.RepoId), DateTime.UtcNow);
+                    var chk = new CheckEngine(Repo, p).Run(full, ct);
+                    if (full) MarkFullCheck();
+                    var what = full ? "повна перевірка" : "швидка перевірка";
+                    summary += chk.Ok ? $"; {what} OK" : $"; {what.ToUpperInvariant()}: проблем {chk.Problems.Count}";
                     foreach (var pr2 in chk.Problems.Take(50)) Log.Write("   перевірка: " + pr2);
                     ok &= chk.Ok;
                 }
@@ -243,6 +267,7 @@ public sealed class Session : IDisposable
         {
             Repo.ReloadIndex();
             var r = new CheckEngine(Repo, p).Run(full, ct);
+            if (full) MarkFullCheck();
             Remember(full ? "Повна перевірка" : "Швидка перевірка", r.Ok,
                 $"пакетів {r.Packs}, блоків {r.Chunks:N0}" + (full ? $", файлів звірено за SHA-256 {r.FilesHashed:N0}" : "") + $", проблем {r.Problems.Count}");
             foreach (var pr in r.Problems.Take(200)) Log.Write("   " + pr);

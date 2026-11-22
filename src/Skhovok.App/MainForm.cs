@@ -60,8 +60,21 @@ internal sealed class MainForm : Form
 
     // обслуговування
     private readonly NumericUpDown _keepLast = Num(), _keepDaily = Num(), _keepWeekly = Num(), _keepMonthly = Num(), _threads = Num(64);
-    private readonly CheckBox _schedOn = new() { Text = "Робити бекап щодня о", AutoSize = true, Margin = new Padding(0, 8, 6, 0) };
+    private readonly CheckBox _schedOn = new() { Text = "Робити бекап за розкладом:", AutoSize = true, Margin = new Padding(0, 8, 6, 0) };
+    private readonly ComboBox _schedDay = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130, Margin = new Padding(0, 4, 6, 0) };
+    private readonly CheckBox _verifyHashes = new()
+    {
+        Text = "Звіряти хеші всіх файлів (перечитувати й ті, у яких не змінилась дата) — довше, зате ловить будь-яку зміну",
+        AutoSize = true,
+    };
+    private static readonly (DayOfWeek? Day, string Title)[] ScheduleDays =
+    [
+        (DayOfWeek.Sunday, "щонеділі"), (DayOfWeek.Monday, "щопонеділка"), (DayOfWeek.Tuesday, "щовівторка"),
+        (DayOfWeek.Wednesday, "щосереди"), (DayOfWeek.Thursday, "щочетверга"), (DayOfWeek.Friday, "щоп'ятниці"),
+        (DayOfWeek.Saturday, "щосуботи"), (null, "щодня"),
+    ];
     private readonly DateTimePicker _schedAt = new() { Format = DateTimePickerFormat.Custom, CustomFormat = "HH:mm", ShowUpDown = true, Width = 80 };
+    private readonly NumericUpDown _fullEvery = Num(90);
 
     static NumericUpDown Num(int max = 999) => new() { Minimum = 0, Maximum = max, Width = 70 };
 
@@ -91,7 +104,19 @@ internal sealed class MainForm : Form
         _timer.Tick += (_, _) => PumpProgress();
         _tabs.SelectedIndexChanged += (_, _) => { if (_tabs.SelectedTab?.Text == "Версії" && _snapList.Items.Count == 0) LoadSnapshots(); };
         FormClosing += OnClosing;
-        Shown += (_, _) => RefreshOverview();
+        Shown += (_, _) =>
+        {
+            try
+            {
+                if (Scheduler.IsOutdated())
+                {
+                    Scheduler.Enable(_s.Settings.Schedule.At);
+                    Log.Write("Задачу розкладу оновлено до нового формату (прострочений бекап доганяється).");
+                }
+            }
+            catch (InvalidOperationException ex) { Log.Write("Не вдалося оновити задачу розкладу: " + ex.Message); }
+            RefreshOverview();
+        };
     }
 
     // ───────────── панелі ─────────────
@@ -306,14 +331,27 @@ internal sealed class MainForm : Form
         col.Controls.Add(r3);
 
         col.Controls.Add(Ui.Text("Розклад", 12f, FontStyle.Bold));
-        col.Controls.Add(Ui.Text("Через Планувальник завдань Windows, від вашого користувача, без прав адміністратора. Якщо ПК був вимкнений — бекап зробиться після ввімкнення. Після бекапу за розкладом старі версії чистяться автоматично.", color: Ui.Muted));
+        col.Controls.Add(Ui.Text("Через Планувальник завдань Windows, від вашого користувача, без прав адміністратора. " +
+            "Пропущений бекап (ПК був вимкнений, не було мережі, збій) робиться при першій можливості: після входу в Windows або протягом 2 годин. " +
+            "Після бекапу за розкладом старі версії чистяться автоматично за політикою вище.", color: Ui.Muted));
         _schedOn.Checked = Scheduler.IsEnabled();
-        _schedAt.Value = DateTime.Today.Add(TimeOnly.TryParse(_s.Settings.Schedule.Time, out var t) ? t.ToTimeSpan() : new TimeSpan(21, 0, 0));
+        _schedAt.Value = DateTime.Today.Add(_s.Settings.Schedule.At.ToTimeSpan());
+        _schedDay.Items.AddRange(ScheduleDays.Select(d => (object)d.Title).ToArray());
+        _schedDay.SelectedIndex = Math.Max(0, Array.FindIndex(ScheduleDays, d => d.Day == _s.Settings.Schedule.Day));
+        _verifyHashes.Checked = _s.Settings.Schedule.VerifyHashes;
         var r4 = Ui.Row();
         var applySched = Ui.Secondary("Застосувати розклад");
         applySched.Click += (_, _) => ApplySchedule();
-        r4.Controls.AddRange([_schedOn, _schedAt, applySched]);
+        r4.Controls.AddRange([_schedOn, _schedDay, Ui.Text("о"), _schedAt, applySched]);
         col.Controls.Add(r4);
+        col.Controls.Add(_verifyHashes);
+        col.Controls.Add(Ui.Text(LastBackupStatus(), color: Ui.Muted));
+        var r4b = Ui.Row();
+        _fullEvery.Value = Math.Clamp(_s.Settings.Schedule.FullCheckDays, 0, 90);
+        r4b.Controls.Add(Ui.Text("Замість швидкої — повна перевірка (з завантаженням усього сховища) раз на днів (0 — ніколи):"));
+        r4b.Controls.Add(_fullEvery);
+        col.Controls.Add(r4b);
+        col.Controls.Add(Ui.Text(FullCheckStatus(), color: Ui.Muted));
 
         col.Controls.Add(Ui.Text("Безпека", 12f, FontStyle.Bold));
         var r5 = Ui.Row();
@@ -354,10 +392,32 @@ internal sealed class MainForm : Form
         var s = _s.Settings.Clone();
         s.Retention = new RetentionPolicy { KeepLast = (int)_keepLast.Value, KeepDaily = (int)_keepDaily.Value, KeepWeekly = (int)_keepWeekly.Value, KeepMonthly = (int)_keepMonthly.Value };
         s.Threads = (int)_threads.Value;
-        s.Schedule = new ScheduleSetting { Enabled = _schedOn.Checked, Time = _schedAt.Value.ToString("HH:mm") };
+        s.Schedule = new ScheduleSetting
+        {
+            Enabled = _schedOn.Checked,
+            Time = _schedAt.Value.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture),
+            Day = ScheduleDays[Math.Max(0, _schedDay.SelectedIndex)].Day,
+            VerifyHashes = _verifyHashes.Checked,
+            FullCheckDays = (int)_fullEvery.Value,
+        };
         _s.UpdateSettings(s);
         _phase.Text = "Налаштування збережено.";
     }
+
+    private string LastBackupStatus()
+    {
+        var sched = _s.Settings.Schedule;
+        var last = _s.Local.LastBackupOk()?.ToLocalTime();
+        var state = last is null ? "вдалого бекапу з цього ПК ще не було"
+            : $"останній вдалий бекап — {last:dd.MM.yyyy HH:mm}";
+        var due = sched.BackupDue(last, DateTime.Now) ? " Бекап ПРОСТРОЧЕНО — за розкладом він почнеться при першій можливості." : "";
+        return $"Розклад: {sched.Describe()}; {state}.{due}";
+    }
+
+    private string FullCheckStatus() =>
+        _s.Local.LastFullCheckUtc.TryGetValue(_s.Repo.Config.RepoId, out var t)
+            ? $"Остання повна перевірка: {t.ToLocalTime():dd.MM.yyyy HH:mm}."
+            : "Повної перевірки цього сховища з цього ПК ще не було — бекап за розкладом зробить її першим же запуском.";
 
     private void ApplySchedule()
     {
