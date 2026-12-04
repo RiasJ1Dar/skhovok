@@ -2,9 +2,9 @@
 # Запуск: pwsh -File installer\build.ps1   (з будь-якої теки)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
-$csproj = Join-Path $root 'src\Skhovok.App\Skhovok.App.csproj'
-$version = ([xml](Get-Content $csproj -Raw)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
-if (-not $version) { throw "Не знайдено <Version> у $csproj" }
+$props = Join-Path $root 'src\Directory.Build.props'
+$version = ([xml](Get-Content $props -Raw)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+if (-not $version) { throw "Не знайдено <Version> у $props" }
 
 # ISCC: змінна ISCC (повний шлях), потім PATH, потім стандартні теки Inno Setup 6/7.
 $iscc = @(

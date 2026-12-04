@@ -98,7 +98,7 @@ internal sealed class MainForm : Form
     public MainForm(Session session)
     {
         _s = session;
-        Text = "Сховок — зашифровані резервні копії";
+        Text = AppInfo.Title("зашифровані резервні копії");
         Icon = AppIcon.Get();
         StartPosition = FormStartPosition.CenterScreen;
         Size = new Size(1100, 760);
@@ -113,6 +113,7 @@ internal sealed class MainForm : Form
         hashPage.Controls.Add(new HashPanel(_s));
         _tabs.TabPages.Add(hashPage);
         _tabs.TabPages.Add(BuildLog());
+        _tabs.TabPages.Add(BuildAbout());
 
         Controls.Add(_tabs);
         Controls.Add(BuildProgressPanel());
@@ -144,6 +145,55 @@ internal sealed class MainForm : Form
     }
 
     // ───────────── панелі ─────────────
+
+    /// <summary>Що це за програма, яка версія, де лежать її файли, куди вона ходить у мережу.</summary>
+    private TabPage BuildAbout()
+    {
+        var page = new TabPage("Про програму") { BackColor = Color.White, AutoScroll = true };
+        var col = Ui.Column();
+        col.Dock = DockStyle.Top;
+        col.Controls.Add(Ui.Text("Сховок", 18f, FontStyle.Bold, Ui.Accent));
+        col.Controls.Add(Ui.Text($"Версія {AppInfo.Version}" + (AppInfo.Commit.Length > 0 ? $" (збірка {AppInfo.Commit})" : "") +
+                                 (AppInfo.ShowVersionInTitle ? " — до версії 1.0 програма ще розвивається, тож версію видно і в заголовку вікна." : ""),
+                                 style: FontStyle.Bold));
+        col.Controls.Add(Ui.Text("Зашифровані резервні копії ваших тек і файлів — у Google Drive або в будь-якій теці (зовнішній диск, мережа). " +
+                                 "Безкоштовна, без реклами і без збору даних."));
+
+        col.Controls.Add(Ui.Text("Захист", 11f, FontStyle.Bold));
+        col.Controls.Add(Ui.Text("• Шифрування: ДСТУ 7624 «Калина-512», поверх — AES-256; автентичність — HMAC-SHA512.\n" +
+                                 "• Пароль перетворюється на ключ через Argon2id; цілісність кожного файлу — ДСТУ 7564 «Купина-512».\n" +
+                                 "• Без пароля або ключа відновлення копії не прочитає ніхто — ні Google, ні автор програми.\n" +
+                                 "• Програма звертається в мережу лише до Google: вхід (у браузері — пароля Google програма не бачить) " +
+                                 "і Google Drive, де вона бачить тільки створені нею файли.", color: Ui.Muted));
+
+        col.Controls.Add(Ui.Text("На цьому комп'ютері", 11f, FontStyle.Bold));
+        var signedIn = StorageLocation.LoadToken() is not null;
+        col.Controls.Add(Ui.Text($"Програма: {Application.ExecutablePath}\n" +
+                                 $"Налаштування і журнал: {LocalState.Dir}\n" +
+                                 $"Сховище: {_s.Local.RepoPath}\n" +
+                                 "Google: " + (signedIn ? "вхід виконано" + (StorageLocation.Account is { } a ? $" ({a})" : "") : "вхід не виконано"),
+                                 color: Ui.Muted));
+        var row = Ui.Row();
+        var openDir = Ui.Secondary("Відкрити теку налаштувань");
+        openDir.Click += (_, _) => { Directory.CreateDirectory(LocalState.Dir); Process.Start("explorer.exe", LocalState.Dir); };
+        var site = Ui.Secondary("Сайт програми");
+        site.Click += (_, _) => Process.Start(new ProcessStartInfo(AppInfo.Site) { UseShellExecute = true });
+        var copy = Ui.Secondary("Копіювати відомості");
+        copy.Click += (_, _) =>
+        {
+            // Для повідомлення про помилку: версія і система, без пароля, ключа, адреси акаунта й шляхів до ваших тек.
+            Clipboard.SetText($"Сховок {AppInfo.Informational}\n{System.Runtime.InteropServices.RuntimeInformation.OSDescription}\n" +
+                              $".NET {Environment.Version}\nСховище: {(StorageLocation.IsDrive(_s.Local.RepoPath) ? "Google Drive (API)" : "тека")}");
+            _phase.Text = "Відомості про версію скопійовано — без пароля, ключа і ваших шляхів.";
+        };
+        row.Controls.AddRange([openDir, site, copy]);
+        col.Controls.Add(row);
+
+        col.Controls.Add(Ui.Text($"© {DateTime.Now.Year} Tertipliatsky. .NET {Environment.Version}, " +
+                                 $"{System.Runtime.InteropServices.RuntimeInformation.OSDescription}.", 8.75f, color: Ui.Muted));
+        page.Controls.Add(col);
+        return page;
+    }
 
     private TabPage BuildLog()
     {

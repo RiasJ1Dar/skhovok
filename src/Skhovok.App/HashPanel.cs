@@ -343,7 +343,7 @@ internal sealed class HashForm : Form
 {
     public HashForm(string? file)
     {
-        Text = "Сховок — перевірка хешу файлу";
+        Text = AppInfo.Title("перевірка хешу файлу");
         Icon = AppIcon.Get();
         StartPosition = FormStartPosition.CenterScreen;
         Size = new Size(1100, 700); // ширина як у головного вікна — рядок алгоритмів і KUPINA-512 вміщаються

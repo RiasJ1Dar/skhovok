@@ -144,7 +144,10 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
             TimeUtc = started,
             Host = Environment.MachineName,
             User = Environment.UserName,
-            ProgramVersion = typeof(BackupEngine).Assembly.GetName().Version?.ToString() ?? "",
+            // InformationalVersion — «0.5.0+коміт», спільна для програми і ядра (src\Directory.Build.props).
+            ProgramVersion = typeof(BackupEngine).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+                                 .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion
+                             ?? typeof(BackupEngine).Assembly.GetName().Version?.ToString() ?? "",
             Sources = snapshotSources,
             Entries = entries.OrderBy(e => e.Path, StringComparer.Ordinal).ToList(),
             Errors = errors.OrderBy(e => e.Path, StringComparer.Ordinal).ToList(),

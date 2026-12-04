@@ -95,7 +95,7 @@ internal sealed class SetupForm : Form
     public SetupForm(LocalState local)
     {
         _local = local;
-        Text = "Сховок — налаштування сховища";
+        Text = AppInfo.Title("налаштування сховища");
         Icon = AppIcon.Get();
         StartPosition = FormStartPosition.CenterScreen;
         AutoSize = true;
