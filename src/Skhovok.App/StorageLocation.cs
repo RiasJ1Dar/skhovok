@@ -33,13 +33,36 @@ internal static class StorageLocation
         _ => throw new NotSupportedException("Невідомий тип сховища: " + inner.GetType().Name),
     };
 
-    public static bool HasClient => File.Exists(ClientPath);
+    /// <summary>
+    /// Клієнт Google, вшитий у програму під час збирання (installer\build.ps1 бере його з локального файлу, у репозиторій
+    /// він не потрапляє). Для настільних програм Google не вважає client_secret таємницею: без входу людини він нічого не відкриває.
+    /// </summary>
+    static string? BuiltInJson
+    {
+        get
+        {
+            using var s = typeof(StorageLocation).Assembly.GetManifestResourceStream("Skhovok.google-client.json");
+            return s is null ? null : new StreamReader(s).ReadToEnd();
+        }
+    }
 
+    /// <summary>Чи вшито клієнт: тоді вхід — одна кнопка, без файлу client_secret….json.</summary>
+    public static bool HasBuiltInClient => BuiltInJson is not null;
+
+    public static bool HasClient => File.Exists(ClientPath) || HasBuiltInClient;
+
+    /// <summary>Свій файл клієнта (якщо людина його поклала) має перевагу над вшитим — токен прив'язаний до клієнта, яким його видано.</summary>
     public static GoogleClient LoadClient()
     {
-        if (!HasClient) throw new FileNotFoundException("Немає даних OAuth-клієнта Google (client_secret….json). Оберіть файл, завантажений з Google Cloud Console.");
-        return GoogleClient.Parse(File.ReadAllText(ClientPath));
+        if (File.Exists(ClientPath)) return GoogleClient.Parse(File.ReadAllText(ClientPath));
+        return BuiltInJson is { } json ? GoogleClient.Parse(json)
+            : throw new FileNotFoundException("У цій збірці немає вшитого клієнта Google. Оберіть файл client_secret….json, завантажений з Google Cloud Console.");
     }
+
+    static string AccountPath => Path.Combine(LocalState.Dir, "gdrive-account.txt");
+
+    /// <summary>Під яким обліковим записом Google виконано вхід (запам'ятовується при вході); null — невідомо.</summary>
+    public static string? Account => File.Exists(AccountPath) ? File.ReadAllText(AccountPath).Trim() is { Length: > 0 } a ? a : null : null;
 
     /// <summary>Перевіряє і копіює файл клієнта з Google Cloud Console у локальну теку програми.</summary>
     public static void ImportClient(string jsonFile)
@@ -51,13 +74,38 @@ internal static class StorageLocation
     }
 
     /// <summary>Вхід у Google через браузер. Блокує до завершення входу (до 5 хвилин).</summary>
-    public static void SignIn()
+    /// <returns>Адреса облікового запису Google або null, якщо Google її не назвав.</returns>
+    public static string? SignIn()
     {
-        var token = GoogleOAuth.Authorize(LoadClient(),
+        var client = LoadClient();
+        var token = GoogleOAuth.Authorize(client,
             url => Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }), TimeSpan.FromMinutes(5));
         Directory.CreateDirectory(LocalState.Dir);
         File.WriteAllBytes(TokenPath, ProtectedData.Protect(Encoding.UTF8.GetBytes(token), Entropy, DataProtectionScope.CurrentUser));
-        Log.Write("Вхід у Google виконано, токен збережено під DPAPI.");
+        if (File.Exists(AccountPath)) File.Delete(AccountPath); // адреса попереднього акаунта вже не про цей вхід
+        var account = RefreshAccount();
+        Log.Write("Вхід у Google виконано" + (account is null ? "" : $" ({account})") + ", токен збережено під DPAPI.");
+        return account;
+    }
+
+    /// <summary>
+    /// Запитати в Google адресу облікового запису і запам'ятати. Невдача не зриває роботу (адреса — лише підпис в «Огляді»),
+    /// але пишеться в журнал.
+    /// </summary>
+    public static string? RefreshAccount()
+    {
+        if (LoadToken() is not { } token) return null;
+        try
+        {
+            var account = GoogleOAuth.AccountEmail(new RefreshTokenSource(LoadClient(), token));
+            File.WriteAllText(AccountPath, account ?? "");
+            return account;
+        }
+        catch (Exception ex) when (ex is IOException or HttpRequestException or UnauthorizedAccessException or TaskCanceledException or FormatException)
+        {
+            Log.Write("Адресу облікового запису Google отримати не вдалося: " + ex.Message);
+            return null;
+        }
     }
 
     public static string? LoadToken()
@@ -70,5 +118,6 @@ internal static class StorageLocation
     public static void SignOut()
     {
         if (File.Exists(TokenPath)) File.Delete(TokenPath);
+        if (File.Exists(AccountPath)) File.Delete(AccountPath);
     }
 }

@@ -133,6 +133,13 @@ internal sealed class MainForm : Form
             }
             catch (InvalidOperationException ex) { Log.Write("Не вдалося оновити задачу розкладу: " + ex.Message); }
             RefreshOverview();
+            // Вхід зроблено версією, що ще не запам'ятовувала адресу акаунта, — дізнатись один раз у фоні.
+            if (StorageLocation.IsDrive(_s.Local.RepoPath) && StorageLocation.Account is null &&
+                string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SKHOVOK_HOME")))
+                _ = this.OffUi(StorageLocation.RefreshAccount).ContinueWith(t =>
+                {
+                    if (t.IsCompletedSuccessfully && t.Result is not null && !IsDisposed) RefreshOverview();
+                }, TaskScheduler.FromCurrentSynchronizationContext());
         };
     }
 
@@ -191,6 +198,13 @@ internal sealed class MainForm : Form
         _current.AutoSize = false;
         _current.Dock = DockStyle.Fill;
         _current.Height = 20;
+        // Рядки підсумку — завжди рівно два і фіксованої висоти. Інакше рядок швидкості то з'являвся, то зникав,
+        // а довгий рядок переносився: панель міняла висоту кілька разів на секунду, і все вікно над нею блимало.
+        _details.AutoSize = false;
+        _details.MaximumSize = Size.Empty;
+        _details.AutoEllipsis = true;
+        _details.Dock = DockStyle.Fill;
+        _details.Height = _details.Font.Height * 2 + 6;
         _details.Visible = _current.Visible = false; // порожні рядки не займають місця, поки нічого не йде
         panel.Controls.Add(col, 0, 0);
         _cancel.Enabled = false;
@@ -243,7 +257,7 @@ internal sealed class MainForm : Form
         foreach (var (name, value) in new (string, Label)[]
         {
             ("Сховище", _factStorage), ("Останній бекап", _factLast), ("Версії", _factVersions),
-            ("Теки", _factSources), ("Розклад", _factSchedule), ("Перевірка", _factCheck), ("Друга копія", _factMirror),
+            ("Що зберігати", _factSources), ("Розклад", _factSchedule), ("Перевірка", _factCheck), ("Друга копія", _factMirror),
         })
         {
             facts.Controls.Add(Ui.Text(name, color: Ui.Muted));
@@ -293,19 +307,26 @@ internal sealed class MainForm : Form
 
         var top = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Padding = new Padding(12, 8, 12, 4) };
         top.Controls.Add(Ui.Text("«Документи» — зберігається все. «Код» — без node_modules, target, bin, obj, .venv та інших проміжних файлів збірки. " +
-                                 "«Агент» — без плагінів, кешів і файлів входу (.credentials.json, auth.json). Винятки: ім'я («*.tmp») або шлях від теки («vendor/winapi*»).", color: Ui.Muted));
+                                 "«Агент» — без плагінів, кешів і файлів входу (.credentials.json, auth.json). Винятки: ім'я («*.tmp») або шлях від теки («vendor/winapi*»). " +
+                                 "Окремі файли — «Додати файли…»: у версіях кожен лежить у теці з назвою з першого стовпця. " +
+                                 "Теки й файли можна просто перетягнути сюди з Провідника.", color: Ui.Muted));
         var row = Ui.Row();
         var add = Ui.Secondary("Додати теку…");
         add.Click += (_, _) => AddSource();
-        var del = Ui.Secondary("Прибрати вибрану");
+        var addFiles = Ui.Secondary("Додати файли…");
+        addFiles.Click += (_, _) => AddFiles();
+        var del = Ui.Secondary("Прибрати вибрані");
         del.Click += (_, _) => { foreach (DataGridViewRow r in _grid.SelectedRows) _grid.Rows.Remove(r); };
         var save = Ui.Primary("Зберегти зміни");
         save.Click += (_, _) => SaveSources();
         row.Controls.Add(add);
+        row.Controls.Add(addFiles);
         row.Controls.Add(del);
         row.Controls.Add(save);
         top.Controls.Add(row);
         _lockWhileBusy.Add(save);
+        EnableDrop(_grid);
+        EnableDrop(page);
         page.Controls.Add(_grid);
         page.Controls.Add(top);
         return page;
@@ -322,26 +343,107 @@ internal sealed class MainForm : Form
     {
         _grid.Rows.Clear();
         foreach (var src in _s.Settings.Sources)
-            _grid.Rows.Add(src.Enabled, src.Name, src.Path, ProfileNames[src.Profile], string.Join("; ", src.ExtraExcludes));
+            AddRow(src.Enabled, src.Name, src.Path, src.Profile, string.Join("; ", src.ExtraExcludes));
+    }
+
+    /// <summary>Рядок джерела. Для окремого файлу «що пропускати» і винятки не мають сенсу — їх не редагують.</summary>
+    private void AddRow(bool on, string name, string path, SourceProfile profile, string excl)
+    {
+        var i = _grid.Rows.Add(on, name, path, ProfileNames[profile], excl);
+        if (File.Exists(path))
+        {
+            var r = _grid.Rows[i];
+            r.Cells["profile"].ReadOnly = r.Cells["excl"].ReadOnly = true;
+            r.Cells["profile"].Style.ForeColor = r.Cells["excl"].Style.ForeColor = Ui.Muted;
+            r.Cells["path"].ToolTipText = "Окремий файл — у версіях лежить у теці «" + name + "»";
+        }
+    }
+
+    /// <summary>Назва, якої ще немає в таблиці: «Звіт», «Звіт (2)», …</summary>
+    private string UniqueName(string name)
+    {
+        var used = _grid.Rows.Cast<DataGridViewRow>().Select(r => r.Cells["name"].Value as string ?? "").ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var n = name;
+        for (int k = 2; used.Contains(n); k++) n = $"{name} ({k})";
+        return n;
+    }
+
+    static string SafeName(string name)
+    {
+        foreach (var c in new[] { '/', '\\', ':', '*', '?', '"', '<', '>', '|' }) name = name.Replace(c.ToString(), "");
+        return name.Trim().Length == 0 ? "Файл" : name.Trim();
     }
 
     private void AddSource()
     {
         using var d = new FolderBrowserDialog { Description = "Тека, яку зберігати", UseDescriptionForTitle = true };
         if (d.ShowDialog(this) != DialogResult.OK) return;
-        var name = Path.GetFileName(d.SelectedPath.TrimEnd('\\'));
-        if (string.IsNullOrEmpty(name)) name = d.SelectedPath.Replace(":", "").Replace("\\", "");
-        _grid.Rows.Add(true, name, d.SelectedPath, ProfileNames[SourceProfile.Documents], "");
+        AddPaths([d.SelectedPath]);
     }
 
-    private void SaveSources()
+    /// <summary>Окремі файли: кожен — своє джерело, у версіях — у теці з назвою файлу без розширення.</summary>
+    private void AddFiles()
+    {
+        using var d = new OpenFileDialog { Title = "Файли, які зберігати (можна кілька — з Ctrl або Shift)", Multiselect = true, Filter = "Усі файли|*.*" };
+        if (d.ShowDialog(this) != DialogResult.OK) return;
+        AddPaths(d.FileNames);
+    }
+
+    /// <summary>
+    /// Теки й файли — з діалогів або перетягнуті з Провідника. Уже наявні в таблиці пропускаються;
+    /// назва — ім'я теки або файлу без розширення, за збігу — «(2)», «(3)».
+    /// </summary>
+    private void AddPaths(IEnumerable<string> paths)
+    {
+        var known = _grid.Rows.Cast<DataGridViewRow>().Select(r => r.Cells["path"].Value as string ?? "").ToHashSet(StringComparer.OrdinalIgnoreCase);
+        int dirs = 0, files = 0, skipped = 0;
+        foreach (var raw in paths)
+        {
+            var path = Path.TrimEndingDirectorySeparator(raw);
+            if (path.Length == 2 && path[1] == ':') path += "\\"; // корінь диска «D:»
+            if (known.Contains(path)) { skipped++; continue; }
+            if (Directory.Exists(path))
+            {
+                var name = Path.GetFileName(path.TrimEnd('\\'));
+                if (string.IsNullOrEmpty(name)) name = "Диск " + path[..1];
+                AddRow(true, UniqueName(SafeName(name)), path, SourceProfile.Documents, "");
+                dirs++;
+            }
+            else if (File.Exists(path))
+            {
+                AddRow(true, UniqueName(SafeName(Path.GetFileNameWithoutExtension(path))), path, SourceProfile.Documents, "");
+                files++;
+            }
+            else { skipped++; continue; }
+            known.Add(path);
+        }
+        var what = (dirs + files == 0 ? "Нічого нового не додано" : $"Додано: тек {dirs}, файлів {files}") +
+                   (skipped > 0 ? $" (уже в списку чи недоступні: {skipped})" : "");
+        // Додане одразу зберігається — щоб перетягнуте не загубилось, якщо забути «Зберегти зміни».
+        // Під час бекапу налаштування не чіпаємо: зберегти можна буде після нього.
+        if (dirs + files > 0 && !_busy) { if (SaveSources()) _phase.Text = what + " і збережено."; }
+        else _phase.Text = what + (dirs + files > 0 ? " — натисніть «Зберегти зміни», коли операція завершиться." : ".");
+    }
+
+    /// <summary>Перетягування тек і файлів з Провідника прямо в таблицю «Що зберігати».</summary>
+    private void EnableDrop(Control c)
+    {
+        c.AllowDrop = true;
+        c.DragEnter += (_, e) => e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
+        c.DragDrop += (_, e) =>
+        {
+            if (e.Data?.GetData(DataFormats.FileDrop) is string[] paths) AddPaths(paths);
+        };
+    }
+
+    private bool SaveSources()
     {
         var list = new List<SourceSetting>();
         foreach (DataGridViewRow r in _grid.Rows)
         {
             var name = (r.Cells["name"].Value as string ?? "").Trim();
             if (name.Length == 0 || name.IndexOfAny(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) >= 0)
-            { Ui.Error(this, $"Недопустима назва «{name}»: не можна порожню і символи / \\ : * ? \" < > |"); return; }
+            { Ui.Error(this, $"Недопустима назва «{name}»: не можна порожню і символи / \\ : * ? \" < > |"); return false; }
             list.Add(new SourceSetting
             {
                 Enabled = r.Cells["on"].Value is true,
@@ -352,11 +454,13 @@ internal sealed class MainForm : Form
             });
         }
         var dup = list.GroupBy(s => s.Name, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1);
-        if (dup is not null) { Ui.Error(this, $"Назва «{dup.Key}» повторюється — у версіях теки змішались би."); return; }
+        if (dup is not null) { Ui.Error(this, $"Назва «{dup.Key}» повторюється — у версіях теки змішались би."); return false; }
         var s = _s.Settings.Clone();
         s.Sources = list;
         _s.UpdateSettings(s);
-        _phase.Text = $"Збережено: {list.Count(x => x.Enabled)} тек увімкнено.";
+        _phase.Text = $"Збережено: увімкнено джерел — {list.Count(x => x.Enabled)}.";
+        RefreshOverview();
+        return true;
     }
 
     private TabPage BuildVersions()
@@ -735,7 +839,7 @@ internal sealed class MainForm : Form
         _goSchedule.Visible = !schedOn;
 
         _factStorage.Text = StorageLocation.IsDrive(_s.Local.RepoPath)
-            ? $"Google Drive: Мій диск/{GoogleDriveStorage.RootNameOf(_s.Local.RepoPath)}"
+            ? $"Google Drive{(StorageLocation.Account is { } acc ? $" ({acc})" : "")}: Мій диск/{GoogleDriveStorage.RootNameOf(_s.Local.RepoPath)}"
             : _s.Local.RepoPath;
         _factLast.Text = _s.Local.LastRunUtc is { } lr
             ? $"{_s.Local.LastRunKind} {Human(lr.ToLocalTime())} — {(_s.Local.LastRunOk ? "успішно" : "ПОМИЛКА")}"
@@ -750,7 +854,9 @@ internal sealed class MainForm : Form
         }
         catch (IOException ex) { _factVersions.Text = "сховище недоступне: " + ex.Message; _factVersions.ForeColor = Ui.Bad; }
         var on = _s.Settings.Sources.Count(x => x.Enabled);
-        _factSources.Text = on == 0 ? "не вибрано жодної — вкладка «Що зберігати»" : $"{on} (вкладка «Що зберігати»)";
+        var files = _s.Settings.Sources.Count(x => x.Enabled && File.Exists(x.Path));
+        _factSources.Text = on == 0 ? "нічого не вибрано — вкладка «Що зберігати»"
+            : (on - files > 0 ? $"тек {on - files}" : "") + (on - files > 0 && files > 0 ? ", " : "") + (files > 0 ? $"окремих файлів {files}" : "") + " (вкладка «Що зберігати»)";
         _factSources.ForeColor = on == 0 ? Ui.Bad : SystemColors.ControlText;
         _factSchedule.Text = schedOn
             ? $"{sched.Describe()}; наступний — {HumanNext(sched.NextSlot(now))}" + (sched.VerifyHashes ? "; зі звіркою хешів усіх файлів" : "")
@@ -839,7 +945,7 @@ internal sealed class MainForm : Form
             _busy = false;
             foreach (var c in _lockWhileBusy) c.Enabled = true;
             _cancel.Enabled = _cancel.Visible = false;
-            _current.Visible = false; // підсумок (_details) лишається видно
+            _current.Text = ""; // рядок лишається на місці порожнім — висота панелі не стрибає
             if (error is OperationCanceledException)
             {
                 _phase.Text = title + ": скасовано.";
@@ -867,14 +973,14 @@ internal sealed class MainForm : Form
         var p = _progress;
         if (p is null) return;
         while (p.Log.TryDequeue(out var line)) AppendLog(line);
-        if (_busy) _phase.Text = p.Phase;
         long total = Math.Max(1, Interlocked.Read(ref p.BytesTotal));
         long done = Interlocked.Read(ref p.BytesDone), uploaded = Interlocked.Read(ref p.BytesUploaded);
         _bar.Value = (int)Math.Clamp(done * 1000 / total, 0, 1000);
-        _details.Text = $"Файлів {Interlocked.Read(ref p.FilesDone):N0} з {Interlocked.Read(ref p.FilesTotal):N0}   •   " +
-                        $"{Format.Bytes(done)} з {Format.Bytes(Interlocked.Read(ref p.BytesTotal))}   •   " +
-                        $"нових {Format.Bytes(Interlocked.Read(ref p.BytesNew))}   •   записано {Format.Bytes(uploaded)}   •   " +
-                        $"без змін {Interlocked.Read(ref p.FromCache):N0}   •   помилок {Interlocked.Read(ref p.Errors)}";
+        // Завжди два рядки: перший — обсяг, другий — лічильники і швидкість. Короткі, щоб не переносились.
+        var line1 = $"Файлів {Interlocked.Read(ref p.FilesDone):N0} з {Interlocked.Read(ref p.FilesTotal):N0}   •   " +
+                    $"{Format.Bytes(done)} з {Format.Bytes(Interlocked.Read(ref p.BytesTotal))}   •   " +
+                    $"нових {Format.Bytes(Interlocked.Read(ref p.BytesNew))}   •   записано {Format.Bytes(uploaded)}";
+        var parts = new List<string> { $"без змін {Interlocked.Read(ref p.FromCache):N0}", $"помилок {Interlocked.Read(ref p.Errors)}" };
         if (_busy)
         {
             // Швидкість за останні 20 с і оцінка залишку. Під час першого бекапу читання впирається у вивантаження,
@@ -882,14 +988,17 @@ internal sealed class MainForm : Form
             var sec = _clock.Elapsed.TotalSeconds;
             _readRate.Add(sec, done);
             _upRate.Add(sec, uploaded);
-            var parts = new List<string>();
             if (_readRate.PerSecond > 0) parts.Add("обробка " + RateMeter.Speed(_readRate.PerSecond));
             if (_upRate.PerSecond > 0) parts.Add("запис у сховище " + RateMeter.Speed(_upRate.PerSecond));
             if (RateMeter.Eta(Interlocked.Read(ref p.BytesTotal) - done, _readRate.PerSecond) is { } eta) parts.Add("залишилось " + RateMeter.Human(eta));
-            if (parts.Count > 0) _details.Text += Environment.NewLine + string.Join("   •   ", parts);
         }
-        _details.ForeColor = Interlocked.Read(ref p.Errors) > 0 ? Ui.Bad : Ui.Muted;
-        _current.Text = _busy ? p.CurrentFile : "";
+        var text = line1 + Environment.NewLine + string.Join("   •   ", parts);
+        if (_details.Text != text) _details.Text = text; // не перемальовувати, якщо нічого не змінилось
+        var color = Interlocked.Read(ref p.Errors) > 0 ? Ui.Bad : Ui.Muted;
+        if (_details.ForeColor != color) _details.ForeColor = color;
+        var cur = _busy ? p.CurrentFile : "";
+        if (_current.Text != cur) _current.Text = cur;
+        if (_busy && _phase.Text != p.Phase) _phase.Text = p.Phase;
     }
 
     private void AppendLog(string line)

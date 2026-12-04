@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Skhovok</AssemblyName>
     <RootNamespace>Skhovok.App</RootNamespace>
-    <Version>0.4.0</Version>
+    <Version>0.5.0</Version>
     <Product>Сховок — зашифровані резервні копії</Product>
     <Company>Tertipliatsky</Company>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
@@ -23,6 +23,12 @@
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <DebugType>embedded</DebugType>
   </PropertyGroup>
+
+  <!-- Клієнт Google «Desktop app», вшитий у exe: вхід однією кнопкою. Файл локальний (*.local.json у .gitignore);
+       без нього збірка працює, але попросить файл client_secret….json. -->
+  <ItemGroup Condition="Exists('google-client.local.json')">
+    <EmbeddedResource Include="google-client.local.json" LogicalName="Skhovok.google-client.json" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Skhovok.Core\Skhovok.Core.csproj" />

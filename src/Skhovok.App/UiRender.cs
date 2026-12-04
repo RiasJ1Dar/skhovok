@@ -30,7 +30,10 @@ internal static class UiRender
 
         using var session = Session.Start(LocalState.Load(), repo, rememberKey: false);
         var s = session.Settings.Clone();
-        s.Sources = [new() { Name = "Документи", Path = data }, new() { Name = "Проєкт", Path = work, Profile = Core.Settings.SourceProfile.Code, ExtraExcludes = ["vendor/winapi*"] }];
+        var single = Path.Combine(work, "кошторис.xlsx");
+        File.WriteAllBytes(single, new byte[30_000]);
+        s.Sources = [new() { Name = "Документи", Path = data }, new() { Name = "Проєкт", Path = work, Profile = Core.Settings.SourceProfile.Code, ExtraExcludes = ["vendor/winapi*"] },
+                     new() { Name = "кошторис", Path = single }];
         session.UpdateSettings(s);
         session.Backup(new BackupProgress(), CancellationToken.None);
 

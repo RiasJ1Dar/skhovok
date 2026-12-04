@@ -81,6 +81,20 @@ public static class GoogleOAuth
         finally { listener.Stop(); }
     }
 
+    public static Uri AboutEndpoint { get; set; } = new("https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)");
+
+    /// <summary>Адреса облікового запису, під яким виконано вхід (Drive about.get — доступно і з областю drive.file).</summary>
+    public static string? AccountEmail(IAccessTokenSource tokens)
+    {
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        using var req = new HttpRequestMessage(HttpMethod.Get, AboutEndpoint);
+        req.Headers.Authorization = new("Bearer", tokens.GetAccessToken());
+        using var resp = http.Send(req);
+        var body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+        if (!resp.IsSuccessStatusCode) throw new IOException($"Google Drive about: HTTP {(int)resp.StatusCode}");
+        return JsonNode.Parse(body)?["user"]?["emailAddress"]?.GetValue<string>();
+    }
+
     internal static JsonObject PostForm(Dictionary<string, string> form)
     {
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };

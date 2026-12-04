@@ -156,9 +156,12 @@ public static class FileHasher
         fullPath = Path.GetFullPath(fullPath);
         foreach (var src in snap.Sources)
         {
-            var root = Path.GetFullPath(src.RootPath).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            if (!fullPath.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue;
-            var rel = src.Name + "/" + fullPath[root.Length..].Replace(Path.DirectorySeparatorChar, '/');
+            var rootFull = Path.GetFullPath(src.RootPath).TrimEnd(Path.DirectorySeparatorChar);
+            var root = rootFull + Path.DirectorySeparatorChar;
+            string rel;
+            if (fullPath.Equals(rootFull, StringComparison.OrdinalIgnoreCase)) rel = src.Name + "/" + Path.GetFileName(fullPath); // джерело — сам цей файл
+            else if (fullPath.StartsWith(root, StringComparison.OrdinalIgnoreCase)) rel = src.Name + "/" + fullPath[root.Length..].Replace(Path.DirectorySeparatorChar, '/');
+            else continue;
             var e = snap.Entries.FirstOrDefault(x => x.Type == EntryType.File && x.Path.Equals(rel, StringComparison.OrdinalIgnoreCase));
             if (e is not null) return e;
         }

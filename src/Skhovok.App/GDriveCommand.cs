@@ -26,8 +26,13 @@ internal static class GDriveCommand
                 case "login":
                     if (args.Length > 1) StorageLocation.ImportClient(args[1]);
                     Console.WriteLine("Відкриваю вхід у Google в браузері…");
-                    StorageLocation.SignIn();
-                    Console.WriteLine("Вхід виконано, токен збережено (DPAPI, лише цей користувач на цьому ПК).");
+                    var account = StorageLocation.SignIn();
+                    Console.WriteLine($"Вхід виконано{(account is null ? "" : " як " + account)}, токен збережено (DPAPI, лише цей користувач на цьому ПК).");
+                    return 0;
+                case "whoami":
+                    Console.WriteLine(StorageLocation.LoadToken() is null ? "Вхід у Google не виконано."
+                        : "Вхід виконано" + (StorageLocation.Account is { } a ? " як " + a : "") +
+                          (StorageLocation.HasBuiltInClient ? "; клієнт Google вшито в програму." : "; клієнт Google — з файлу."));
                     return 0;
                 case "logout":
                     StorageLocation.SignOut();
@@ -36,7 +41,7 @@ internal static class GDriveCommand
                 case "test":
                     return Test();
                 default:
-                    Console.WriteLine("Використання: Skhovok.exe gdrive login [client_secret.json] | test | logout");
+                    Console.WriteLine("Використання: Skhovok.exe gdrive login [client_secret.json] | whoami | test | logout");
                     return 2;
             }
         }

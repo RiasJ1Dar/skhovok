@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using Skhovok.Core.Backup;
 using Skhovok.Core.Crypto;
+using Skhovok.Core.Hashing;
 using Skhovok.Core.Maintenance;
 using Skhovok.Core.Repo;
 using Skhovok.Core.Restore;
@@ -25,6 +26,7 @@ public static class RepoChecks
         yield return ("Початкові теки — з локального файлу: лише наявні, %змінні% розкриваються", DefaultSourcesFile);
         yield return ("Розклад: повна перевірка раз на N днів, 0 — ніколи", FullCheckSchedule);
         yield return ("Недоступне джерело — помилка у знімку, не тиша", MissingSourceReported);
+        yield return ("Окремий файл як джерело: бекап, інкремент, відновлення, звірка з бекапом", FileSource);
         yield return ("Перевірка: повна знаходить зіпсований пакет", CheckFindsCorruption);
         yield return ("SHA256SUMS/MD5SUMS: усі файли сховища, стандартний формат, зміна і пропажа помічаються", StorageSums);
         yield return ("Відновлення зіпсованого блоку — помилка, а не тихо криві дані", RestoreDetectsCorruption);
@@ -213,6 +215,32 @@ public static class RepoChecks
         Assert.True(!snap.IsComplete, "знімок позначено неповним");
         Assert.True(snap.Errors.Any(e => e.Path == "Нема"), "помилка називає джерело");
         Assert.Equal(1, snap.FileCount, "наявне джерело збережено");
+    }
+
+    static void FileSource()
+    {
+        using var sb = new Sandbox();
+        var file = sb.Write("звіт за рік.docx", RandomNumberGenerator.GetBytes(70_000));
+        sb.Write("сусід.txt", "не має потрапити"u8.ToArray()); // поруч у тій самій теці — не джерело
+        using var repo = sb.NewRepo(out _);
+        var src = new SourceSetting { Name = "Звіт", Path = file };
+        var cache = FileCache.InMemory();
+        var snap = Backup(repo, src, cache);
+        Assert.True(snap.IsComplete, "знімок повний");
+        Assert.Equal(1, snap.FileCount, "у знімку рівно один файл");
+        Assert.True(snap.Entries.Any(e => e.Type == EntryType.File && e.Path == "Звіт/звіт за рік.docx"), "файл лежить у теці з назвою джерела");
+        Assert.True(FileHasher.FindInSnapshot(snap, file) is not null, "«Звірити з бекапом» знаходить файл-джерело");
+
+        var p = new BackupProgress();
+        Backup(repo, src, cache, p);
+        Assert.Equal(1L, p.FromCache, "незмінений файл удруге не читається");
+
+        var loaded = Snapshot.Load(repo, Snapshot.List(repo).First());
+        var res = new RestoreEngine(repo, new BackupProgress()).Run(loaded, sb.Out);
+        Assert.True(res.Ok, "відновлення без помилок");
+        var back = Path.Combine(sb.Out, "Звіт", "звіт за рік.docx");
+        Assert.True(File.ReadAllBytes(back).AsSpan().SequenceEqual(File.ReadAllBytes(file)), "байт у байт");
+        Assert.Equal(1, Directory.GetFiles(sb.Out, "*", SearchOption.AllDirectories).Length, "сусідній файл не відновлено — його й не зберігали");
     }
 
     static string FirstPackPath(Sandbox sb) =>

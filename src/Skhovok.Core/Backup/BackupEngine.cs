@@ -46,10 +46,20 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
         {
             ct.ThrowIfCancellationRequested();
             snapshotSources.Add(new SnapshotSource(src.Name, src.Path));
+            if (File.Exists(src.Path))
+            {
+                // Джерело — окремий файл: у версіях він лежить у теці з назвою джерела («Назва/файл.docx»),
+                // тож відновлення, порівняння версій і сторож працюють так само, як для тек.
+                var f = new FileInfo(src.Path);
+                var parent = f.Directory!;
+                items.Add(new Item(src, parent.FullName, src.Name, true, 0, parent.LastWriteTimeUtc, parent.CreationTimeUtc, FileAttributes.Directory));
+                items.Add(new Item(src, f.FullName, src.Name + "/" + f.Name, false, f.Length, f.LastWriteTimeUtc, f.CreationTimeUtc, f.Attributes));
+                continue;
+            }
             if (!Directory.Exists(src.Path))
             {
-                errors.Add(new SnapshotError(src.Name, $"Тека джерела не знайдена: {src.Path}"));
-                progress.Info($"ПОМИЛКА: тека «{src.Name}» не знайдена: {src.Path}");
+                errors.Add(new SnapshotError(src.Name, $"Джерело не знайдено (тека чи файл): {src.Path}"));
+                progress.Info($"ПОМИЛКА: «{src.Name}» не знайдено: {src.Path}");
                 continue;
             }
             Walk(src, items, errors, ct);

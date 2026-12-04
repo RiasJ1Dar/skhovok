@@ -17,6 +17,7 @@ public enum SourceProfile
 public sealed class SourceSetting
 {
     public string Name { get; set; } = "";
+    /// <summary>Тека або окремий файл. Файл у версіях лежить у теці з назвою джерела: «Назва/файл».</summary>
     public string Path { get; set; } = "";
     public bool Enabled { get; set; } = true;
     public SourceProfile Profile { get; set; } = SourceProfile.Documents;
@@ -181,7 +182,7 @@ public sealed class AppSettings
         foreach (var src in list)
         {
             src.Path = Environment.ExpandEnvironmentVariables(src.Path);
-            if (Directory.Exists(src.Path)) s.Sources.Add(src);
+            if (Directory.Exists(src.Path) || File.Exists(src.Path)) s.Sources.Add(src);
         }
         return s;
     }

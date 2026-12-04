@@ -87,6 +87,7 @@ internal sealed class SetupForm : Form
     private readonly CheckBox _useRecovery = new() { Text = "Пароль втрачено — увійти ключем відновлення", AutoSize = true, Visible = false };
     private readonly CheckBox _remember = new() { Text = "Пам'ятати ключ на цьому ПК (потрібно для автоматичного бекапу)", AutoSize = true, Checked = true };
     private readonly Label _status = Ui.Text("", color: Ui.Muted);
+    private readonly Label _account = Ui.Text("", color: Ui.Good);
     private readonly Button _ok = Ui.Primary("Далі");
 
     public Session? Result { get; private set; }
@@ -112,7 +113,7 @@ internal sealed class SetupForm : Form
         var pathRow = Ui.Row();
         // Вхід у Google уже виконано — пропонуємо Google Drive напряму (рекомендовано), інакше теку.
         _path.Text = !string.IsNullOrEmpty(local.RepoPath) ? local.RepoPath
-            : StorageLocation.HasClient && StorageLocation.LoadToken() is not null ? GoogleDriveStorage.Scheme + StorageLocation.DefaultDriveFolder
+            : StorageLocation.HasClient ? GoogleDriveStorage.Scheme + StorageLocation.DefaultDriveFolder
             : Ui.DefaultRepoPath();
         var browse = Ui.Secondary("Огляд…");
         browse.Click += (_, _) =>
@@ -120,15 +121,19 @@ internal sealed class SetupForm : Form
             using var d = new FolderBrowserDialog { Description = "Тека сховища", UseDescriptionForTitle = true, SelectedPath = Directory.Exists(_path.Text) ? _path.Text : "" };
             if (d.ShowDialog(this) == DialogResult.OK) _path.Text = d.SelectedPath;
         };
-        var drive = Ui.Secondary("Google Drive напряму…");
-        drive.Click += async (_, _) => await DriveSignInAsync();
+        var signedIn = StorageLocation.LoadToken() is not null;
+        var drive = Ui.Secondary(signedIn ? "Увійти іншим акаунтом Google…" : "Увійти через Google…");
+        drive.Click += async (_, _) => { await DriveSignInAsync(); drive.Text = StorageLocation.LoadToken() is null ? "Увійти через Google…" : "Увійти іншим акаунтом Google…"; };
         pathRow.Controls.Add(_path);
         pathRow.Controls.Add(drive);
         pathRow.Controls.Add(browse);
         col.Controls.Add(pathRow);
-        col.Controls.Add(Ui.Text("Рекомендовано: «Google Drive напряму» (gdrive://…) — через API, без Google Drive для ПК: кожен файл після завантаження " +
-                                 "звіряється з MD5, який порахував Google, а бекап завершено — значить, усе вже в хмарі. Сховок бачить лише файли, створені ним самим. " +
+        col.Controls.Add(_account);
+        col.Controls.Add(Ui.Text("Рекомендовано: Google Drive напряму (gdrive://…) — через API, без Google Drive для ПК: кожен файл після завантаження " +
+                                 "звіряється з MD5, який порахував Google, а бекап завершено — значить, усе вже в хмарі. Сховок бачить лише файли, створені ним самим, " +
+                                 "і не бачить вашого пароля Google — вхід відбувається в браузері. " +
                                  "«Огляд…» — звичайна тека (зовнішній диск, мережева тека, тека Google Drive для ПК).", color: Ui.Muted));
+        ShowAccount();
 
         col.Controls.Add(Ui.Text("Пароль (не коротший за 12 символів; краще фраза з кількох слів):", style: FontStyle.Bold));
         col.Controls.Add(_pass1);
@@ -158,7 +163,17 @@ internal sealed class SetupForm : Form
         _ok.Text = create ? "Створити сховище" : "Підключити";
     }
 
-    /// <summary>Вхід у Google: за потреби — вибір файлу OAuth-клієнта, далі браузер; місце сховища стає «gdrive://Skhovok».</summary>
+    private void ShowAccount()
+    {
+        var signedIn = StorageLocation.LoadToken() is not null;
+        _account.Visible = signedIn;
+        _account.Text = "✓ Вхід у Google виконано" + (StorageLocation.Account is { } a ? ": " + a : "") + ".";
+    }
+
+    /// <summary>
+    /// Вхід у Google: браузер → дозвіл → місце сховища стає «gdrive://Skhovok». Клієнт Google вшито в програму;
+    /// файл client_secret….json питаємо лише у збірці без нього (зібраній з вихідних кодів без локального клієнта).
+    /// </summary>
     private async Task DriveSignInAsync()
     {
         try
@@ -175,9 +190,10 @@ internal sealed class SetupForm : Form
             }
             _ok.Enabled = false;
             _status.Text = "У браузері відкрито вхід у Google — увійдіть і дозвольте доступ (до 5 хвилин)…";
-            await this.OffUi(() => { StorageLocation.SignIn(); return 0; });
+            await this.OffUi(StorageLocation.SignIn);
             _path.Text = GoogleDriveStorage.Scheme + StorageLocation.DefaultDriveFolder;
-            _status.Text = "Вхід у Google виконано. Сховище буде в «Мій диск/" + StorageLocation.DefaultDriveFolder + "».";
+            ShowAccount();
+            _status.Text = "Сховище буде в «Мій диск/" + StorageLocation.DefaultDriveFolder + "».";
         }
         catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException)
         {
@@ -194,6 +210,11 @@ internal sealed class SetupForm : Form
         bool create = _create.Checked, recovery = _useRecovery.Checked, remember = _remember.Checked;
         if (path.Length == 0) { Ui.Error(this, "Вкажіть теку сховища."); return; }
         if (create && secret != _pass2.Text) { Ui.Error(this, "Паролі не збігаються."); return; }
+        if (StorageLocation.IsDrive(path) && StorageLocation.LoadToken() is null)
+        {
+            await DriveSignInAsync(); // сховище в Google Drive, а входу ще не було — спершу вхід, далі як звичайно
+            if (StorageLocation.LoadToken() is null) return;
+        }
 
         _ok.Enabled = false;
         _status.Text = create ? "Створюю сховище (Argon2id, ~1 с)…" : "Перевіряю пароль…";

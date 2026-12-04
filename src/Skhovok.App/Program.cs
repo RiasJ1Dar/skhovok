@@ -8,7 +8,7 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
-        if (args.Length > 0 && args[0] is "backup" or "check")
+        if (args.Length > 0 && args[0] is "backup" or "check" or "restore")
             return RunCommand(args);
         if (args.Length > 0 && args[0] == "gdrive")
             return GDriveCommand.Run(args[1..]);
@@ -114,6 +114,24 @@ static class Program
                 Thread.Sleep(400);
                 while (p.Log.TryDequeue(out var line)) Say(line);
                 if (notify) Notifier.AfterScheduledBackup(session);
+            }
+            else if (args[0] == "restore")
+            {
+                // restore <порожня тека> [--filter частина/шляху] — остання версія; кожен файл звіряється Купиною-512.
+                // Лише в порожню або нову теку: так команда фізично не може перезаписати оригінали.
+                var to = args.Length > 1 && !args[1].StartsWith("--") ? Path.GetFullPath(args[1])
+                    : throw new ArgumentException("Використання: Skhovok.exe restore <порожня тека> [--filter частина/шляху]");
+                if (Directory.Exists(to) && Directory.EnumerateFileSystemEntries(to).Any())
+                    throw new InvalidOperationException($"Тека {to} не порожня — відновлюю лише в порожню або нову теку.");
+                var fi = Array.IndexOf(args, "--filter");
+                var filter = fi > 0 && fi + 1 < args.Length ? args[fi + 1] : "";
+                var last = Core.Repo.Snapshot.List(session.Repo).LastOrDefault()
+                           ?? throw new InvalidOperationException("У сховищі ще немає версій.");
+                var snap = Core.Repo.Snapshot.Load(session.Repo, last);
+                var r = session.Restore(snap, to, filter, Core.Restore.ExistingFileMode.Skip, p, cts.Token);
+                Say($"Відновлено з версії {snap.TimeUtc.ToLocalTime():dd.MM.yyyy HH:mm} у {to}: файлів {r.Files:N0}, {Format.Bytes(r.Bytes)}, помилок {r.Errors.Count}.");
+                foreach (var e in r.Errors) Say($"ПОМИЛКА: {e.Path}: {e.Message}");
+                code = r.Ok ? 0 : 1;
             }
             else
             {

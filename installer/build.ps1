@@ -18,6 +18,10 @@ if (-not $iscc) { throw 'Немає Inno Setup (ISCC.exe). Вкажіть шля
 Write-Host "== ISCC: $iscc"
 
 Write-Host "== Сховок $version"
+# Клієнт Google вшивається в exe, щоб вхід був однією кнопкою. Файл не в репозиторії (*.local.json) — кладеться руками
+# з Google Cloud Console (OAuth client «Desktop app») або копіюється з %LOCALAPPDATA%\Skhovok\gdrive-client.json.
+$client = Join-Path $root 'src\Skhovok.App\google-client.local.json'
+if (-not (Test-Path $client)) { throw "Немає $client — інсталятор без вшитого клієнта Google вимагав би від людини файл client_secret….json." }
 Write-Host '== Перевірки'
 dotnet run --project (Join-Path $root 'tests\Skhovok.Checks') -c Release
 if ($LASTEXITCODE -ne 0) { throw 'Перевірки не пройшли — інсталятор не збирається.' }
