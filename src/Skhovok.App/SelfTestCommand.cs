@@ -157,6 +157,9 @@ internal static class SelfTestCommand
         sw.Restart();
         var full = new CheckEngine(repo, new BackupProgress()).Run(full: true);
         r.Check(full.Ok && full.FilesHashed > 0, $"повна: SHA-256 файлів сховища {full.FilesHashed}, блоків розшифровано {full.Chunks}, проблем {full.Problems.Count} ({sw.Elapsed.TotalSeconds:F1} с)");
+        r.Check(full.FilesVerified > 0 && full.FilesVerified <= s1.FileCount,
+                $"повна: файлів складено з блоків і звірено за Купиною-512 {full.FilesVerified} (різних за вмістом із {s1.FileCount}), {Format.Bytes(full.BytesVerified)}");
+        r.Check(full.PackDownloads == full.Packs, $"повна: кожен пакет завантажено один раз ({full.PackDownloads} завантажень на {full.Packs} пакетів)");
         foreach (var pr in full.Problems.Take(5)) r.Info("проблема: " + pr);
 
         // ── 4. Зміни на «ПК» і бекап зі звіркою хешів ───────────

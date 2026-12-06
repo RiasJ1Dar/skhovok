@@ -28,6 +28,7 @@ public static class RepoChecks
         yield return ("Недоступне джерело — помилка у знімку, не тиша", MissingSourceReported);
         yield return ("Окремий файл як джерело: бекап, інкремент, відновлення, звірка з бекапом", FileSource);
         yield return ("Перевірка: повна знаходить зіпсований пакет", CheckFindsCorruption);
+        yield return ("Повна перевірка: кожен файл усіх версій за Купиною-512, пакет завантажується раз", FullCheckVerifiesEveryFile);
         yield return ("SHA256SUMS/MD5SUMS: усі файли сховища, стандартний формат, зміна і пропажа помічаються", StorageSums);
         yield return ("Відновлення зіпсованого блоку — помилка, а не тихо криві дані", RestoreDetectsCorruption);
         yield return ("Відбудова: знімок відкривається на «новому ПК» лише з паролем", NewMachine);
@@ -338,6 +339,65 @@ public static class RepoChecks
         Assert.True(!new CheckEngine(repo, new BackupProgress()).Run(full: true).Ok, "повна перевірка знаходить зіпсований байт");
         File.Delete(pack);
         Assert.True(!new CheckEngine(repo, new BackupProgress()).Run(full: false).Ok, "швидка перевірка знаходить зниклий пакет");
+    }
+
+    /// <summary>Сховище, що рахує завантаження кожного файлу (повна перевірка має брати пакет один раз).</summary>
+    sealed class CountingStorage(IStorage inner) : IStorage
+    {
+        public readonly Dictionary<string, int> Reads = new(StringComparer.Ordinal);
+        public string Description => inner.Description;
+        public bool Exists(string path) => inner.Exists(path);
+        public long Size(string path) => inner.Size(path);
+        public DateTime ModifiedUtc(string path) => inner.ModifiedUtc(path);
+        public byte[] ReadAll(string path) { Reads[path] = Reads.GetValueOrDefault(path) + 1; return inner.ReadAll(path); }
+        public byte[] ReadRange(string path, long offset, int length) { Reads[path] = Reads.GetValueOrDefault(path) + 1; return inner.ReadRange(path, offset, length); }
+        public void WriteAll(string path, ReadOnlySpan<byte> data, bool overwrite = false) => inner.WriteAll(path, data, overwrite);
+        public void Delete(string path) => inner.Delete(path);
+        public IReadOnlyList<string> List(string dir, bool recursive = false) => inner.List(dir, recursive);
+    }
+
+    static void FullCheckVerifiesEveryFile()
+    {
+        using var sb = new Sandbox();
+        MakeTree(sb);
+        var counting = new CountingStorage(new FolderStorage(sb.Store));
+        var (repo, _) = Repository.Create(counting, Password, FastArgon);
+        using (repo)
+        {
+            Backup(repo, sb.Source());
+            sb.Write("Тека-1/звіт.pdf", RandomNumberGenerator.GetBytes(310_000)); // друга версія з іншим вмістом
+            Backup(repo, sb.Source());
+
+            counting.Reads.Clear();
+            var ok = new CheckEngine(repo, new BackupProgress()).Run(full: true);
+            Assert.True(ok.Ok, "чисте сховище: " + string.Join(" | ", ok.Problems));
+            // 6 файлів першої версії + новий вміст звіту в другій; незмінені файли другої версії не звіряються вдруге.
+            Assert.Equal(7, ok.FilesVerified, "кожен різний файл усіх версій звірено за Купиною-512");
+            Assert.True(ok.BytesVerified > 3 * 1024 * 1024, $"обсяг звіреного: {ok.BytesVerified}");
+            var packReads = counting.Reads.Where(kv => kv.Key.StartsWith(RepoPaths.Packs + "/", StringComparison.Ordinal)).ToList();
+            Assert.True(packReads.Count == ok.Packs && packReads.All(kv => kv.Value == 1),
+                "кожен пакет завантажено рівно раз: " + string.Join(", ", packReads.Select(kv => $"{kv.Key}={kv.Value}")));
+            Assert.Equal(ok.Packs, ok.PackDownloads, "лічильник завантажень");
+
+            // Знімок підписаний ключем, тож підробити його може лише власник ключа — але перевірка має звіряти,
+            // а не вірити: хибна Купина і хибний розмір у записі знімка ловляться, хоч блоки цілі.
+            var name = Snapshot.List(repo)[^1];
+            var snap = Snapshot.Load(repo, name);
+            SnapshotEntry Forge(SnapshotEntry e, bool kupyna) => new()
+            {
+                Type = e.Type, Path = e.Path, Size = kupyna ? e.Size : e.Size + 1, ModifiedUtc = e.ModifiedUtc, CreatedUtc = e.CreatedUtc,
+                Attributes = e.Attributes, Chunks = e.Chunks,
+                Kupyna512 = kupyna ? e.Kupyna512.Select((b, i) => i == 0 ? (byte)(b ^ 1) : b).ToArray() : e.Kupyna512,
+            };
+            snap.Entries = snap.Entries.Select(e => e.Path.EndsWith("великий.zip") ? Forge(e, kupyna: true)
+                                                  : e.Path.EndsWith("акт №1.txt") ? Forge(e, kupyna: false) : e).ToList();
+            repo.Storage.Delete(RepoPaths.Snapshot(name));
+            snap.Save(repo);
+            var bad = new CheckEngine(repo, new BackupProgress()).Run(full: true);
+            Assert.True(bad.Problems.Any(p => p.Contains("великий.zip") && p.Contains("Купина-512")), "хибну Купину знайдено: " + string.Join(" | ", bad.Problems));
+            Assert.True(bad.Problems.Any(p => p.Contains("акт №1.txt") && p.Contains("байтів")), "хибний розмір знайдено: " + string.Join(" | ", bad.Problems));
+            Assert.True(new CheckEngine(repo, new BackupProgress()).Run(full: false).Ok, "швидка перевірка вмісту не складає (очікувано)");
+        }
     }
 
     static void RestoreDetectsCorruption()

@@ -4,6 +4,17 @@ using Skhovok.Checks;
 // Код виходу: 0 — усе пройшло, 1 — є невдачі.
 if (args.Length > 0 && args[0] == "--bench-argon") { Bench.Argon(); return 0; }
 if (args.Length >= 3 && args[0] == "--real") return RealData.Run(args[1], args[2..]);
+if (args.Length > 0 && args[0] == "--discover")
+{
+    // Лише показати, що автопошук знайшов би на цьому ПК (нічого не змінює): --discover [шлях до наявних джерел через ;]
+    var have = args.Length > 1 ? args[1].Split(';', StringSplitOptions.RemoveEmptyEntries) : [];
+    var found = Skhovok.Core.Settings.AgentDiscovery.Find(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), have);
+    foreach (var c in found)
+        Console.WriteLine($"{(c.Covered ? "є  " : c.Suggested ? "ДОД" : "   ")} [{c.Group}] {c.Name} = {c.Path} ({c.Profile}) {c.Note}");
+    foreach (var u in Skhovok.Core.Settings.AgentDiscovery.Unreadable) Console.WriteLine("НЕ ПРОЧИТАНО: " + u);
+    return 0;
+}
 var only = args.Length > 0 ? args[0] : null;
 var checks = CryptoChecks.All()
     .Concat(RepoChecks.All())
@@ -11,6 +22,7 @@ var checks = CryptoChecks.All()
     .Concat(ScheduleChecks.All())
     .Concat(GuardChecks.All())
     .Concat(GDriveChecks.All())
+    .Concat(DiscoveryChecks.All())
     .Where(c => only is null || c.Name.Contains(only, StringComparison.OrdinalIgnoreCase))
     .ToList();
 

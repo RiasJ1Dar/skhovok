@@ -26,6 +26,17 @@ public sealed class SourceSetting
 }
 
 /// <summary>
+/// Самі знаходити, що зберігати: теки Claude Code і Codex, сховища Obsidian і теки проєктів, у яких працювали агенти.
+/// Знайдене одразу додається у «Що зберігати» (перед кожним бекапом і під час запуску програми).
+/// </summary>
+public sealed class AutoDiscoverSetting
+{
+    public bool Enabled { get; set; } = true;
+    /// <summary>Шляхи, які людина прибрала зі списку: знову самі не додаються.</summary>
+    public List<string> Ignored { get; set; } = [];
+}
+
+/// <summary>
 /// За замовчуванням — дві версії: найновіша за цей тиждень і за попередній (щоб було куди відкотитися).
 /// Більше історії — збільшити «щотижневих» або додати «щомісячні» у вкладці «Обслуговування».
 /// </summary>
@@ -148,6 +159,7 @@ public sealed class AppSettings
     public GuardSetting Guard { get; set; } = new();
     /// <summary>Шлях — локальний для цього ПК; у копії налаштувань у сховищі він теж є, але на іншому ПК просто не знайдеться.</summary>
     public MirrorSetting Mirror { get; set; } = new();
+    public AutoDiscoverSetting AutoDiscover { get; set; } = new();
     /// <summary>0 — за кількістю ядер.</summary>
     public int Threads { get; set; }
 
@@ -155,7 +167,9 @@ public sealed class AppSettings
     {
         [SourceProfile.Documents] = [],
         [SourceProfile.Code] = ["node_modules", "target", "bin", "obj", ".venv", "venv", "__pycache__", ".gradle", ".next", ".pytest_cache", ".mypy_cache", ".vs"],
-        [SourceProfile.Agent] = ["plugins", "cache", ".sandbox-bin", "browser", ".credentials.json", "auth.json", "auth.json.lock", "auth.lock"],
+        // Агент: розмови, пам'ять, скіли й налаштування — так; плагіни, кеші, пісочниці, тимчасове і файли входу — ні.
+        [SourceProfile.Agent] = ["plugins", "cache", ".sandbox-bin", "browser", ".credentials.json", "auth.json", "auth.json.lock", "auth.lock",
+                                 ".tmp", "tmp", ".sandbox", ".sandbox-secrets", "shell-snapshots", "session-env"],
     };
 
     private static readonly JsonSerializerOptions Json = new()

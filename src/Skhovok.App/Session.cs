@@ -172,6 +172,29 @@ public sealed class Session : IDisposable
         LocalState.SaveSettings(s);
     }
 
+    /// <summary>
+    /// Автопошук: нові теки проєктів Claude Code / Codex, теки самих агентів і сховища Obsidian — одразу у «Що зберігати»
+    /// (якщо не вимкнено і людина їх не прибирала). Повертає додане. Конфіг агента, що не читається, — у журнал, не мовчки.
+    /// </summary>
+    public List<SourceSetting> AutoDiscoverSources(bool evenIfOff = false)
+    {
+        // Ізольований режим перевірок (SKHOVOK_HOME): справжні теки людини в тестове сховище не тягнемо.
+        if (Environment.GetEnvironmentVariable("SKHOVOK_HOME") is { Length: > 0 }) return [];
+        var s = Settings.Clone();
+        bool wasOn = s.AutoDiscover.Enabled;
+        if (evenIfOff) s.AutoDiscover.Enabled = true;   // «Знайти зараз» — людина попросила явно
+        AgentDiscovery.Unreadable.Clear();
+        var added = AgentDiscovery.AutoAdd(s,
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
+        s.AutoDiscover.Enabled = wasOn;
+        foreach (var u in AgentDiscovery.Unreadable) Log.Write("Автопошук: не вдалося прочитати " + u);
+        if (added.Count == 0) return added;
+        UpdateSettings(s);
+        Log.Write("Додано автоматично у «Що зберігати»: " + string.Join("; ", added.Select(a => $"{a.Name} = {a.Path}")));
+        return added;
+    }
+
     /// <summary>Налаштування зберігаються і в сховищі (зашифровано) — на новому ПК список тек підтягнеться сам.</summary>
     void SaveSettingsToRepo()
     {
@@ -269,6 +292,16 @@ public sealed class Session : IDisposable
             try
             {
                 Repo.ReloadIndex(); // інший ПК міг дописати своє
+                try
+                {
+                    foreach (var a in AutoDiscoverSources()) p.Info($"Додано автоматично: «{a.Name}» — {a.Path}");
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Автопошук — додаток до бекапу, не привід його зривати; але слід лишається в журналі й на екрані.
+                    p.Info("Автопошук нових тек не вдався: " + ex.Message);
+                    Log.Write("Автопошук: " + ex);
+                }
                 var previous = LoadLatestSnapshot(p);
                 var cache = FileCache.Load(LocalState.CachePath(Id));
                 var verify = scheduled && Settings.Schedule.VerifyHashes;
@@ -360,7 +393,9 @@ public sealed class Session : IDisposable
             var r = new CheckEngine(Repo, p).Run(full, ct);
             if (full) MarkFullCheck();
             Remember(full ? "Повна перевірка" : "Швидка перевірка", r.Ok,
-                $"пакетів {r.Packs}, блоків {r.Chunks:N0}" + (full ? $", файлів звірено за SHA-256 {r.FilesHashed:N0}" : "") + $", проблем {r.Problems.Count}");
+                (full ? $"файлів усіх версій звірено за Купиною-512 {r.FilesVerified:N0}, " : "") +
+                $"пакетів {r.Packs}" + (full ? $" (завантажень {r.PackDownloads})" : "") + $", блоків {r.Chunks:N0}" +
+                (full ? $", зашифрованих файлів за SHA-256 {r.FilesHashed:N0}" : "") + $", проблем {r.Problems.Count}");
             foreach (var pr in r.Problems.Take(200)) Log.Write("   " + pr);
             return r;
         });

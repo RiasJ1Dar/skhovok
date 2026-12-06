@@ -133,6 +133,7 @@ internal sealed class MainForm : Form
                 }
             }
             catch (InvalidOperationException ex) { Log.Write("Не вдалося оновити задачу розкладу: " + ex.Message); }
+            if (_s.Settings.AutoDiscover.Enabled) DiscoverSources(manual: false);
             RefreshOverview();
             // Вхід зроблено версією, що ще не запам'ятовувала адресу акаунта, — дізнатись один раз у фоні.
             if (StorageLocation.IsDrive(_s.Local.RepoPath) && StorageLocation.Account is null &&
@@ -366,7 +367,8 @@ internal sealed class MainForm : Form
         var addFiles = Ui.Secondary("Додати файли…");
         addFiles.Click += (_, _) => AddFiles();
         var del = Ui.Secondary("Прибрати вибрані");
-        del.Click += (_, _) => { foreach (DataGridViewRow r in _grid.SelectedRows) _grid.Rows.Remove(r); };
+        del.Click += (_, _) => RemoveSelected();
+        BuildSourcesMenu();
         var save = Ui.Primary("Зберегти зміни");
         save.Click += (_, _) => SaveSources();
         row.Controls.Add(add);
@@ -375,11 +377,84 @@ internal sealed class MainForm : Form
         row.Controls.Add(save);
         top.Controls.Add(row);
         _lockWhileBusy.Add(save);
+
+        // Автопошук: теки проєктів, у яких працювали Claude Code і Codex, самі ці агенти й сховища Obsidian.
+        var autoRow = Ui.Row();
+        _autoCheck.Text = "Самі додавати нові проєкти Claude / Codex і нотатки Obsidian";
+        new ToolTip { AutoPopDelay = 20000 }.SetToolTip(_autoCheck,
+            "Перед кожним бекапом і під час запуску програма дивиться, у яких теках працювали Claude Code і Codex,\n" +
+            "і додає ці теки (профіль «Код»), теки самих агентів з розмовами й пам'яттю (профіль «Агент»)\n" +
+            "та сховища нотаток Obsidian. Прибране вами зі списку саме не повертається.");
+        _autoCheck.AutoSize = true;
+        _autoCheck.Checked = _s.Settings.AutoDiscover.Enabled;
+        _autoCheck.Margin = new Padding(0, 6, 12, 0);
+        _autoCheck.CheckedChanged += (_, _) =>
+        {
+            var s = _s.Settings.Clone();
+            s.AutoDiscover.Enabled = _autoCheck.Checked;
+            _s.UpdateSettings(s);
+            _phase.Text = _autoCheck.Checked ? "Автопошук увімкнено: нове додаватиметься перед кожним бекапом." : "Автопошук вимкнено.";
+        };
+        var findNow = Ui.Secondary("Знайти зараз");
+        findNow.Click += (_, _) => DiscoverSources(manual: true);
+        _forgetIgnored.Click += (_, _) =>
+        {
+            var s = _s.Settings.Clone();
+            s.AutoDiscover.Ignored.Clear();
+            _s.UpdateSettings(s);
+            UpdateAutoTexts();
+            DiscoverSources(manual: true);
+        };
+        autoRow.Controls.Add(_autoCheck);
+        autoRow.Controls.Add(findNow);
+        autoRow.Controls.Add(_forgetIgnored);
+        top.Controls.Add(autoRow);
+        _lockWhileBusy.AddRange([findNow, _forgetIgnored, _autoCheck]);
+        UpdateAutoTexts();
         EnableDrop(_grid);
         EnableDrop(page);
         page.Controls.Add(_grid);
         page.Controls.Add(top);
         return page;
+    }
+
+    private readonly CheckBox _autoCheck = new();
+    private readonly Button _forgetIgnored = Ui.Secondary("Повернути прибрані");
+    /// <summary>Шляхи, прибрані зі списку під час операції: в «не додавати самим» потрапляють разом зі збереженням.</summary>
+    private readonly HashSet<string> _pendingIgnored = new(StringComparer.OrdinalIgnoreCase);
+
+    private void UpdateAutoTexts()
+    {
+        int n = _s.Settings.AutoDiscover.Ignored.Count;
+        _forgetIgnored.Visible = n > 0;
+        _forgetIgnored.Text = $"Повернути прибрані ({n})";
+    }
+
+    /// <summary>
+    /// Знайти й одразу додати нові теки (автопошук). Під час операції не чіпаємо — бекап зробить це сам на початку.
+    /// <paramref name="manual"/> — кнопка «Знайти зараз»: шукає навіть із вимкненою галочкою і каже, якщо нового немає.
+    /// </summary>
+    private void DiscoverSources(bool manual)
+    {
+        if (_busy) return;
+        try
+        {
+            var added = _s.AutoDiscoverSources(evenIfOff: manual);
+            if (added.Count > 0)
+            {
+                FillGrid();
+                var what = "Знайдено і додано у «Що зберігати»: " + string.Join(", ", added.Select(a => "«" + a.Name + "»")) + ". Прибрати зайве — права кнопка на рядку.";
+                _phase.Text = what;
+                AppendLog(what);
+                RefreshOverview();
+            }
+            else if (manual) _phase.Text = "Нових проєктів, тек агентів чи сховищ Obsidian не знайдено — усе вже в списку або прибране вами.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Write("Автопошук: " + ex);
+            _phase.Text = "Автопошук не вдався: " + ex.Message;
+        }
     }
 
     private static readonly Dictionary<SourceProfile, string> ProfileNames = new()
@@ -475,6 +550,62 @@ internal sealed class MainForm : Form
         else _phase.Text = what + (dirs + files > 0 ? " — натисніть «Зберегти зміни», коли операція завершиться." : ".");
     }
 
+    /// <summary>Права кнопка на рядку: показати в Провіднику, прибрати зі списку. Delete — те саме, що «Прибрати».</summary>
+    private void BuildSourcesMenu()
+    {
+        var show = new ToolStripMenuItem("Показати в Провіднику", null, (_, _) => ShowSelectedInExplorer());
+        var remove = new ToolStripMenuItem("Прибрати зі списку", null, (_, _) => RemoveSelected());
+        var menu = new ContextMenuStrip();
+        menu.Items.AddRange(new ToolStripItem[] { show, new ToolStripSeparator(), remove });
+        menu.Opening += (_, e) =>
+        {
+            int n = _grid.SelectedRows.Count;
+            if (n == 0) { e.Cancel = true; return; }
+            remove.Text = n > 1 ? $"Прибрати зі списку ({n})" : "Прибрати зі списку";
+            show.Enabled = n == 1;
+        };
+        _grid.ContextMenuStrip = menu;
+        // Права кнопка спершу виділяє рядок під курсором (якщо він ще не серед виділених) — меню діє саме на нього.
+        _grid.CellMouseDown += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Right || e.RowIndex < 0) return;
+            var row = _grid.Rows[e.RowIndex];
+            if (!row.Selected) { _grid.ClearSelection(); row.Selected = true; }
+        };
+        _grid.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode != Keys.Delete || _grid.IsCurrentCellInEditMode) return;
+            RemoveSelected();
+            e.Handled = true;
+        };
+    }
+
+    /// <summary>
+    /// Прибрати вибрані рядки і одразу зберегти (як і додавання). Уже зроблені версії цих тек лишаються в сховищі —
+    /// їх видаляє лише чистка за політикою версій.
+    /// </summary>
+    private void RemoveSelected()
+    {
+        var rows = _grid.SelectedRows.Cast<DataGridViewRow>().ToList();
+        if (rows.Count == 0) return;
+        var names = rows.Select(r => r.Cells["name"].Value as string ?? "").ToList();
+        // Прибране людиною автопошук більше сам не додає (повернути — «Повернути прибрані»).
+        foreach (var r in rows)
+            if (r.Cells["path"].Value is string { Length: > 0 } path) _pendingIgnored.Add(path);
+        foreach (var r in rows) _grid.Rows.Remove(r);
+        var what = (names.Count == 1 ? $"Прибрано «{names[0]}»" : $"Прибрано {names.Count}") + " зі списку";
+        if (!_busy) { if (SaveSources()) _phase.Text = what + " і збережено. Уже зроблені версії лишаються в сховищі."; }
+        else _phase.Text = what + " — натисніть «Зберегти зміни», коли операція завершиться.";
+    }
+
+    private void ShowSelectedInExplorer()
+    {
+        if (_grid.SelectedRows.Count != 1 || _grid.SelectedRows[0].Cells["path"].Value is not string path) return;
+        if (File.Exists(path)) Process.Start("explorer.exe", $"/select,\"{path}\"");
+        else if (Directory.Exists(path)) Process.Start("explorer.exe", $"\"{path}\"");
+        else Ui.Error(this, $"Шляху «{path}» зараз немає (диск від'єднано чи теку перенесено).");
+    }
+
     /// <summary>Перетягування тек і файлів з Провідника прямо в таблицю «Що зберігати».</summary>
     private void EnableDrop(Control c)
     {
@@ -507,7 +638,14 @@ internal sealed class MainForm : Form
         if (dup is not null) { Ui.Error(this, $"Назва «{dup.Key}» повторюється — у версіях теки змішались би."); return false; }
         var s = _s.Settings.Clone();
         s.Sources = list;
+        // Прибрані рядки — у «не додавати самим», якщо їх справді немає в новому списку (могли додати знову).
+        foreach (var path in _pendingIgnored)
+            if (!list.Any(x => x.Path.Equals(path, StringComparison.OrdinalIgnoreCase)) &&
+                !s.AutoDiscover.Ignored.Contains(path, StringComparer.OrdinalIgnoreCase))
+                s.AutoDiscover.Ignored.Add(path);
+        _pendingIgnored.Clear();
         _s.UpdateSettings(s);
+        UpdateAutoTexts();
         _phase.Text = $"Збережено: увімкнено джерел — {list.Count(x => x.Enabled)}.";
         RefreshOverview();
         return true;
@@ -671,7 +809,9 @@ internal sealed class MainForm : Form
         // ── Перевірка ──
         col.Controls.Add(Ui.Text("Перевірка сховища", 12f, FontStyle.Bold));
         col.Controls.Add(Ui.Text("Швидка — чи всі файли бекапу на місці і (для Google Drive) чи збігаються з MD5, який порахував Google; без завантаження. " +
-                                 "Повна — завантажує кожен файл сховища, звіряє SHA-256 із записаним у момент бекапу і розшифровує кожен блок. " +
+                                 "Повна — те саме, що відновлення, тільки без запису на диск: кожен файл кожної версії складається з блоків " +
+                                 "і звіряється з Купиною-512 і розміром, записаними під час бекапу; кожен файл сховища — з SHA-256. " +
+                                 "Кожен пакет завантажується один раз і тримається лише в пам'яті — на диску нічого не лишається. " +
                                  "Займає час і трафік, як усе сховище.", color: Ui.Muted));
         var r1 = Ui.Row();
         var quick = Ui.Secondary("Швидка перевірка");
@@ -777,8 +917,11 @@ internal sealed class MainForm : Form
     }
 
     private static string Summ(Core.Maintenance.CheckResult r) =>
-        (r.Ok ? $"Сховище в порядку: знімків {r.Snapshots}, пакетів {r.Packs}, блоків {r.Chunks:N0}" +
-                (r.FilesHashed > 0 ? $", файлів звірено за SHA-256: {r.FilesHashed:N0}." : ".")
+        (r.Ok ? (r.FilesVerified > 0
+                    ? $"Сховище в порядку: усі {r.FilesVerified:N0} файлів усіх {r.Snapshots} версій відновлюються — Купина-512 і розмір збіглися " +
+                      $"({Format.Bytes(r.BytesVerified)}). Пакетів {r.Packs} (завантажень {r.PackDownloads}), блоків {r.Chunks:N0}, " +
+                      $"файлів сховища за SHA-256: {r.FilesHashed:N0}."
+                    : $"Сховище в порядку: знімків {r.Snapshots}, пакетів {r.Packs}, блоків {r.Chunks:N0}.")
               : $"Знайдено проблем: {r.Problems.Count}. Перша: {r.Problems[0]} (усі — у журналі).")
         + (r.Unrecorded > 0 ? $" Файлів без запису в SHA256SUMS: {r.Unrecorded} — «Записати суми наявних файлів»." : "");
 
@@ -933,6 +1076,7 @@ internal sealed class MainForm : Form
     private void StartBackup()
     {
         if (_s.Settings.Sources.Count(x => x.Enabled) == 0) { Ui.Error(this, "Не вибрано жодної теки — вкладка «Що зберігати»."); return; }
+        int sourcesBefore = _s.Settings.Sources.Count;
         RunOp("Бекап", (p, ct) =>
         {
             var snap = _s.Backup(p, ct);
@@ -940,7 +1084,11 @@ internal sealed class MainForm : Form
                 ? $"Бекап готовий: {snap.FileCount:N0} файлів, нових даних {Format.Bytes(snap.NewBytes)}, записано {Format.Bytes(snap.UploadedBytes)}."
                 : $"Бекап зроблено, але {snap.Errors.Count} файлів НЕ збережено (див. «Версії» → «Помилки знімка» або журнал).")
                 + (_s.LastGuard is { Suspicious: true } ? " УВАГА: підозріло багато змін у файлах — див. «Огляд»." : "");
-        }, afterOk: () => _snapList.Items.Clear());
+        }, afterOk: () =>
+        {
+            _snapList.Items.Clear();
+            if (_s.Settings.Sources.Count != sourcesBefore) FillGrid(); // бекап сам додав знайдене автопошуком
+        });
     }
 
     private void StartRestore(string filter)
@@ -1025,7 +1173,13 @@ internal sealed class MainForm : Form
         while (p.Log.TryDequeue(out var line)) AppendLog(line);
         long total = Math.Max(1, Interlocked.Read(ref p.BytesTotal));
         long done = Interlocked.Read(ref p.BytesDone), uploaded = Interlocked.Read(ref p.BytesUploaded);
-        _bar.Value = (int)Math.Clamp(done * 1000 / total, 0, 1000);
+        // Етапи без обсягу (наявність файлів сховища, заголовки пакетів) рухають смугу кількістю файлів —
+        // інакше вона стоїть на нулі всю перевірку.
+        long filesTotal = Interlocked.Read(ref p.FilesTotal);
+        int bar = Interlocked.Read(ref p.BytesTotal) > 0 ? (int)(done * 1000 / total)
+                : filesTotal > 0 ? (int)(Interlocked.Read(ref p.FilesDone) * 1000 / filesTotal) : 0;
+        bar = Math.Clamp(bar, 0, 1000);
+        if (_bar.Value != bar) _bar.Value = bar;
         // Завжди два рядки: перший — обсяг, другий — лічильники і швидкість. Короткі, щоб не переносились.
         var line1 = $"Файлів {Interlocked.Read(ref p.FilesDone):N0} з {Interlocked.Read(ref p.FilesTotal):N0}   •   " +
                     $"{Format.Bytes(done)} з {Format.Bytes(Interlocked.Read(ref p.BytesTotal))}   •   " +

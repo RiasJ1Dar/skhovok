@@ -86,7 +86,8 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
                 new ParallelOptions { MaxDegreeOfParallelism = threads > 0 ? threads : Environment.ProcessorCount, CancellationToken = ct },
                 item =>
                 {
-                    progress.CurrentFile = item.FullPath;
+                    // Поточний файл показує BackupFile — лише той, що справді читається. Незмінені (з кешу) проскакують
+                    // миттєво; якби їх теж показувати, великі старі файли миготіли б так, ніби їх зберігають заново.
                     try
                     {
                         entries.Add(BackupFile(item, writer));
@@ -217,6 +218,7 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
             return Entry(item, cached.Kupyna512, cached.Chunks);
         }
 
+        progress.CurrentFile = item.FullPath;
         for (int attempt = 1; ; attempt++)
         {
             try

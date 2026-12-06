@@ -204,13 +204,21 @@ public sealed class PackWriter
     public static List<(ChunkId Id, BlobLocation Location)> ReadHeader(Repository repo, string packId)
     {
         var path = RepoPaths.Pack(packId);
-        var size = repo.Storage.Size(path);
+        return ParseHeader(repo, packId, repo.Storage.Size(path), (off, len) => repo.Storage.ReadRange(path, off, len));
+    }
+
+    /// <summary>Заголовок із пакета, який уже в пам'яті (повна перевірка — без повторного звернення до сховища).</summary>
+    public static List<(ChunkId Id, BlobLocation Location)> ReadHeader(Repository repo, string packId, byte[] pack) =>
+        ParseHeader(repo, packId, pack.Length, (off, len) => pack.AsSpan((int)off, len).ToArray());
+
+    private static List<(ChunkId Id, BlobLocation Location)> ParseHeader(Repository repo, string packId, long size, Func<long, int, byte[]> readRange)
+    {
         if (size < 8) throw new TamperedException($"Пакет {packId} закороткий ({size} байтів).");
-        var tail = repo.Storage.ReadRange(path, size - 8, 8);
+        var tail = readRange(size - 8, 8);
         if (!tail.AsSpan(4).SequenceEqual(EndMagic)) throw new TamperedException($"Пакет {packId} обрізаний: немає кінцевої мітки.");
         int headerLen = BinaryPrimitives.ReadInt32LittleEndian(tail);
         if (headerLen <= 0 || headerLen > size - 8) throw new TamperedException($"Пакет {packId}: неправильна довжина заголовка.");
-        var sealedHeader = repo.Storage.ReadRange(path, size - 8 - headerLen, headerLen);
+        var sealedHeader = readRange(size - 8 - headerLen, headerLen);
         var header = repo.Sealer.Open(BlobKind.PackHeader, Encoding.ASCII.GetBytes(packId), sealedHeader);
         using var r = new BinaryReader(new MemoryStream(header));
         if (!r.ReadBytes(4).AsSpan().SequenceEqual("SKP1"u8)) throw new InvalidDataException("Невідомий формат заголовка пакета.");
@@ -243,26 +251,42 @@ public sealed class PackCache(Repository repo, int maxPacks = 4)
     private readonly LinkedList<(string Id, byte[] Data)> _lru = new();
     private readonly object _lock = new();
 
-    public byte[] Read(BlobLocation loc)
+    /// <summary>Скільки разів пакет довелося завантажити зі сховища (повторно — якщо його вже витіснено з пам'яті).</summary>
+    public int Downloads { get; private set; }
+    public long BytesDownloaded { get; private set; }
+
+    /// <summary>Викликається щоразу, коли пакет щойно завантажено, — з тими самими байтами (повна перевірка рахує з них SHA-256).</summary>
+    public Action<string, byte[]>? Loaded { get; init; }
+
+    /// <summary>Пакети, що зараз у пам'яті, від останнього використаного.</summary>
+    public IReadOnlyList<string> Cached { get { lock (_lock) return _lru.Select(n => n.Id).ToList(); } }
+
+    /// <summary>Увесь пакет (із пам'яті або завантажений).</summary>
+    public byte[] Pack(string packId)
     {
-        byte[] pack;
         lock (_lock)
         {
             var node = _lru.First;
-            while (node is not null && node.Value.Id != loc.PackId) node = node.Next;
+            while (node is not null && node.Value.Id != packId) node = node.Next;
             if (node is not null)
             {
                 _lru.Remove(node);
                 _lru.AddFirst(node);
-                pack = node.Value.Data;
+                return node.Value.Data;
             }
-            else
-            {
-                pack = repo.Storage.ReadAll(RepoPaths.Pack(loc.PackId));
-                _lru.AddFirst((loc.PackId, pack));
-                while (_lru.Count > maxPacks) _lru.RemoveLast();
-            }
+            var pack = repo.Storage.ReadAll(RepoPaths.Pack(packId));
+            Downloads++;
+            BytesDownloaded += pack.Length;
+            _lru.AddFirst((packId, pack));
+            while (_lru.Count > maxPacks) _lru.RemoveLast();
+            Loaded?.Invoke(packId, pack);
+            return pack;
         }
+    }
+
+    public byte[] Read(BlobLocation loc)
+    {
+        var pack = Pack(loc.PackId);
         if (loc.Offset + loc.Length > pack.Length) throw new TamperedException($"Пакет {loc.PackId} коротший, ніж записано в індексі.");
         return pack.AsSpan((int)loc.Offset, loc.Length).ToArray();
     }
