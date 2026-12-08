@@ -29,6 +29,7 @@ public sealed class FakeDrive : HttpMessageHandler
     public int Fail503OnChunk = 0;     // 503 на N наступних шматків resumable
     public bool Expire401Once;         // один раз 401 — клієнт має оновити токен
     public bool CorruptUploads;        // сервер «зберігає» не те, що прийняв
+    public bool CorruptDownloads;      // віддає не те, що зберігає (останній байт змінено)
     public int Requests, Uploads, ResumableChunks, FoldersCreated;
 
     public int FileCount { get { lock (_lock) return _files.Values.Count(f => f.Mime != Folder); } }
@@ -62,7 +63,9 @@ public sealed class FakeDrive : HttpMessageHandler
 
             if (path == "drive/v3/files" && req.Method == HttpMethod.Get) return List(q);
             if (path == "drive/v3/files" && req.Method == HttpMethod.Post) return CreateFolder(JsonNode.Parse(Body(req))!.AsObject());
-            if (path.StartsWith("drive/v3/files/") && req.Method == HttpMethod.Get) return Download(path[15..], req);
+            if (path.StartsWith("drive/v3/files/") && req.Method == HttpMethod.Get)
+                return q["alt"] == "media" ? Download(path[15..], req)
+                     : _files.TryGetValue(path[15..], out var mf) ? Json(Meta(mf)) : new(HttpStatusCode.NotFound);
             if (path.StartsWith("drive/v3/files/") && req.Method == HttpMethod.Delete)
                 return _files.Remove(path[15..]) ? new(HttpStatusCode.NoContent) : new(HttpStatusCode.NotFound);
             if (path.StartsWith("upload/drive/v3/files"))
@@ -133,6 +136,7 @@ public sealed class FakeDrive : HttpMessageHandler
             data = data[(int)r.From!.Value..((int)r.To!.Value + 1)];
             status = HttpStatusCode.PartialContent;
         }
+        if (CorruptDownloads && data.Length > 0) { data = (byte[])data.Clone(); data[^1] ^= 0xFF; }
         return new(status) { Content = new ByteArrayContent(data) };
     }
 

@@ -19,6 +19,57 @@ public static class GDriveChecks
         yield return ("Google Drive API: сервер зберіг не те — запис провалюється (MD5 Google)", CorruptUploadDetected);
         yield return ("Google Drive API: бекап → відновлення; підміну в хмарі ловить швидка перевірка за MD5 сервера", RepositoryOnDrive);
         yield return ("Google Drive API: одночасні записи — кожна тека створюється раз, усі файли на місці", ConcurrentWrites);
+        yield return ("Google Drive API: файл перезаписав інший процес — читання бере свіжий розмір, а не з кешу", StaleListing);
+        yield return ("Google Drive API: вікно відкрите, бекап за розкладом дописав знімок — бекап і чистка у вікні його бачать", TwoProcesses);
+    }
+
+    static void StaleListing()
+    {
+        var d = new FakeDrive();
+        using var window = Open(d);
+        window.WriteAll("SHA256SUMS", new byte[100]);
+        using (var scheduled = Open(d)) scheduled.WriteAll("SHA256SUMS", new byte[317], overwrite: true);
+        Assert.Equal(317, window.ReadAll("SHA256SUMS").Length, "застарілий розмір у переліку не ламає читання");
+        Assert.Equal(317L, window.Size("SHA256SUMS"), "і перелік оновився");
+        using (var scheduled = Open(d)) scheduled.WriteAll("SHA256SUMS", new byte[400], overwrite: true);
+        d.CorruptDownloads = true;
+        var ex = Assert.Throws<IOException>(() => window.ReadAll("SHA256SUMS"), "вміст не збігається з MD5 сервера — помилка, а не тиша");
+        Assert.True(ex.Message.Contains("MD5"), "у помилці — MD5: " + ex.Message);
+    }
+
+    static void TwoProcesses()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "skhovok-gd2-" + Guid.NewGuid().ToString("N")[..8]);
+        var data = Path.Combine(root, "дані");
+        Directory.CreateDirectory(data);
+        File.WriteAllBytes(Path.Combine(data, "перший.bin"), RandomNumberGenerator.GetBytes(3 * 1024 * 1024));
+        var d = new FakeDrive();
+        const string pw = "довгий пароль для перевірки";
+        try
+        {
+            var argon = new Argon2Settings(8 * 1024, 1, 1, Primitives.Random(32));
+            var src = new SourceSetting { Name = "Дані", Path = data };
+            using (var first = Repository.Create(Open(d), pw, argon).Repo)
+                new BackupEngine(first, FileCache.InMemory(), new BackupProgress()).Run([src]);
+
+            using var window = Repository.OpenWithPassword(Open(d), pw); // вікно відкрили й не закривали
+            string scheduledSnap;
+            File.WriteAllBytes(Path.Combine(data, "другий.bin"), RandomNumberGenerator.GetBytes(3 * 1024 * 1024));
+            Thread.Sleep(1100); // імена знімків — з точністю до секунди
+            using (var scheduled = Repository.OpenWithPassword(Open(d), pw)) // окремий процес «backup --scheduled»
+                scheduledSnap = new BackupEngine(scheduled, FileCache.InMemory(), new BackupProgress()).Run([src]).Name;
+
+            window.ReloadIndex(); // так починається бекап у вікні — тут 08.12.2026 падало на SHA256SUMS
+            Assert.True(Snapshot.List(window).Contains(scheduledSnap), "вікно бачить знімок, зроблений за розкладом");
+            var pr = new PruneEngine(window, new BackupProgress()).Run(new RetentionPolicy { KeepLast = 1, KeepDaily = 0, KeepWeekly = 0, KeepMonthly = 0 });
+            Assert.Equal(1, pr.SnapshotsRemoved, "чистка у вікні прибрала старий знімок, а не свіжий");
+
+            using var check = Repository.OpenWithPassword(Open(d), pw);
+            Assert.True(new CheckEngine(check, new BackupProgress()).Run(full: true).Ok, "після чистки сховище ціле");
+            var r = new RestoreEngine(check, new BackupProgress()).Run(Snapshot.Load(check, scheduledSnap), Path.Combine(root, "out"));
+            Assert.True(r.Ok && r.Files == 2, "знімок за розкладом відновлюється повністю");
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     static void ConcurrentWrites()

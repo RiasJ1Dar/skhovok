@@ -381,6 +381,7 @@ public sealed class Session : IDisposable
     public RestoreResult Restore(Snapshot snap, string target, string filter, ExistingFileMode mode, BackupProgress p, CancellationToken ct) =>
         Exclusive("Відновлення", () =>
         {
+            Repo.ReloadIndex(); // чистка в іншому процесі чи на іншому ПК могла перепакувати блоки
             var r = new RestoreEngine(Repo, p).Run(snap, target, filter, mode, 0, ct);
             Remember("Відновлення", r.Ok, $"{snap.Name} → {target}: файлів {r.Files:N0}, пропущено {r.Skipped:N0}, помилок {r.Errors.Count}");
             return r;

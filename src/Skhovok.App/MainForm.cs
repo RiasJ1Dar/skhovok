@@ -1219,7 +1219,13 @@ internal sealed class MainForm : Form
         _tree.Nodes.Clear();
         _openSnap = null;
         List<string> names;
-        try { names = Snapshot.List(_s.Repo); }
+        try
+        {
+            // Версії, які дописав бекап за розкладом, поки вікно було відкрите. Не посеред операції цього вікна:
+            // перелік, знятий до її запису, затер би щойно записаний файл у кеші.
+            if (!_busy) _s.Repo.Storage.Refresh();
+            names = Snapshot.List(_s.Repo);
+        }
         catch (IOException ex) { Ui.Error(this, "Сховище недоступне: " + ex.Message); return; }
         foreach (var n in Enumerable.Reverse(names))
             _snapList.Items.Add(new ListViewItem([Snapshot.TimeFromName(n).ToLocalTime().ToString("dd.MM.yyyy HH:mm"), "…", "", "", ""]) { Tag = n });

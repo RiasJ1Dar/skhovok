@@ -50,6 +50,7 @@ public sealed class ChecksummedStorage : IStorage
     public byte[] ReadAll(string path) => _inner.ReadAll(path);
     public byte[] ReadRange(string path, long offset, int length) => _inner.ReadRange(path, offset, length);
     public IReadOnlyList<string> List(string dir, bool recursive = false) => _inner.List(dir, recursive);
+    public void Refresh() => _inner.Refresh();
 
     public void WriteAll(string path, ReadOnlySpan<byte> data, bool overwrite = false)
     {
@@ -72,9 +73,12 @@ public sealed class ChecksummedStorage : IStorage
     /// </summary>
     public void Reload()
     {
+        // Спершу свіжий перелік: інакше розмір SHA256SUMS береться з кешу, а вміст — уже дописаний
+        // бекапом за розкладом (08.12.2026: «завантажено 15678 байтів, а Google Drive каже 15461»).
+        _inner.Refresh();
+        var present = new HashSet<string>(_inner.List("", recursive: true), StringComparer.Ordinal);
         var disk = _inner.Exists(Sha256Sums) ? Parse(_inner.ReadAll(Sha256Sums)) : [];
         var md5 = _inner.Exists(Md5Sums) ? Parse(_inner.ReadAll(Md5Sums)) : [];
-        var present = new HashSet<string>(_inner.List("", recursive: true), StringComparer.Ordinal);
         lock (_lock)
         {
             foreach (var (path, sha) in disk)

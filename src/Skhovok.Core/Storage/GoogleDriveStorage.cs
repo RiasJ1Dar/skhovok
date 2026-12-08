@@ -169,7 +169,14 @@ public sealed class GoogleDriveStorage : IStorage, IRemoteChecksums, IDisposable
     {
         var e = Get(path);
         var data = SendBytes(() => new HttpRequestMessage(HttpMethod.Get, new Uri(_api, $"drive/v3/files/{e.Id}?alt=media")));
-        if (data.Length != e.Size) throw new IOException($"{path}: завантажено {data.Length} байтів, а Google Drive каже {e.Size}.");
+        if (data.Length == e.Size) return data;
+        // Розмір із переліку міг застаріти: файл перезаписав інший процес чи ПК. Питаємо сервер про цей файл
+        // зараз і приймаємо вміст, лише якщо збігаються і розмір, і MD5, пораховані Google.
+        var fresh = ToEntry(SendJson(() => new HttpRequestMessage(HttpMethod.Get, new Uri(_api, $"drive/v3/files/{e.Id}?fields={Fields}"))));
+        var md5 = Convert.ToHexString(MD5.HashData(data));
+        if (data.Length != fresh.Size || !md5.Equals(fresh.Md5, StringComparison.OrdinalIgnoreCase))
+            throw new IOException($"{path}: завантажено {data.Length} байтів (MD5 {md5}), а Google Drive каже {fresh.Size} (MD5 {fresh.Md5}); у переліку було {e.Size}.");
+        lock (_lock) _files[Norm(path)] = fresh;
         return data;
     }
 

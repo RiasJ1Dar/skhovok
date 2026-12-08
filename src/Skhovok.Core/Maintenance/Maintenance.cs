@@ -308,6 +308,9 @@ public sealed class PruneEngine(Repository repo, BackupProgress progress)
     public PruneResult Run(RetentionPolicy policy, bool dryRun = false, bool allowRepack = true, CancellationToken ct = default)
     {
         progress.Phase = "Чистка версій";
+        // Свіжий перелік ОБОВ'ЯЗКОВО: знімок, дописаний бекапом за розкладом поки вікно було відкрите,
+        // інакше не потрапить у «лишаються», і його пакети підуть під видалення як нічиї.
+        repo.Storage.Refresh();
         var all = Snapshot.List(repo);
         var keep = Retention.SelectToKeep(all, policy);
         var remove = all.Where(n => !keep.Contains(n)).ToList();

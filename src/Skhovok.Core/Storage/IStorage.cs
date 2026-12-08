@@ -21,6 +21,12 @@ public interface IStorage
     void Delete(string path);
     /// <summary>Імена файлів (без шляху теки) у теці; рекурсивно — відносні шляхи від теки.</summary>
     IReadOnlyList<string> List(string dir, bool recursive = false);
+    /// <summary>
+    /// Забути закешований перелік файлів і перечитати його з місця зберігання. Потрібно на початку кожної
+    /// операції: поки програма відкрита, бекап за розкладом (окремий процес) чи інший ПК дописує сховище.
+    /// Теці нічого не треба — вона читає диск щоразу.
+    /// </summary>
+    void Refresh() { }
 }
 
 public sealed class FolderStorage : IStorage
