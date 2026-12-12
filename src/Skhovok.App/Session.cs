@@ -47,14 +47,76 @@ public sealed class LocalState
 
     public static LocalState Load()
     {
-        try { return File.Exists(StatePath) ? JsonSerializer.Deserialize<LocalState>(File.ReadAllBytes(StatePath)) ?? new() : new(); }
-        catch (JsonException ex) { Log.Write("local.json пошкоджено, створено новий: " + ex.Message); return new(); }
+        var s = ReadDisk() ?? new();
+        s.RememberSeen();
+        return s;
     }
 
-    public void Save()
+    /// <summary>
+    /// Зберегти, НЕ затираючи того, що за цей час записав інший процес (бекап за розкладом, поки вікно відкрите):
+    /// під міжпроцесним замком перечитати файл, злити (пізніші відмітки перемагають) і записати атомарно.
+    /// </summary>
+    public void Save() => Locked(() =>
     {
+        if (ReadDisk() is { } disk) MergeFrom(disk);
         Directory.CreateDirectory(Dir);
-        File.WriteAllBytes(StatePath, JsonSerializer.SerializeToUtf8Bytes(this, Json));
+        var tmp = StatePath + ".tmp";
+        File.WriteAllBytes(tmp, JsonSerializer.SerializeToUtf8Bytes(this, Json));
+        File.Move(tmp, StatePath, overwrite: true);
+        RememberSeen();
+    });
+
+    /// <summary>Підтягнути з файлу те, що записав інший процес (без запису).</summary>
+    public void Sync() => Locked(() =>
+    {
+        if (ReadDisk() is { } disk) MergeFrom(disk);
+        RememberSeen();
+    });
+
+    // Які підозри ми вже бачили: прибрана людиною не має повернутися з файлу при злитті.
+    private Dictionary<string, DateTime> _seenGuards = [];
+    private readonly Lock _gate = new();
+
+    void RememberSeen() => _seenGuards = GuardAlerts.ToDictionary(kv => kv.Key, kv => kv.Value.TimeUtc);
+
+    void MergeFrom(LocalState d)
+    {
+        if (StateMerge.IsNewer(d.LastRunUtc, LastRunUtc))
+            (LastRunUtc, LastRunKind, LastRunOk, LastRunSummary) = (d.LastRunUtc, d.LastRunKind, d.LastRunOk, d.LastRunSummary);
+        StateMerge.Latest(LastFullCheckUtc, d.LastFullCheckUtc);
+        StateMerge.Latest(LastBackupOkUtc, d.LastBackupOkUtc);
+        StateMerge.Latest(LastRepackUtc, d.LastRepackUtc);
+        StateMerge.Latest(LastMirrorUtc, d.LastMirrorUtc);
+        StateMerge.Latest(LastNotifyUtc, d.LastNotifyUtc);
+        StateMerge.Removable(GuardAlerts, d.GuardAlerts, _seenGuards, a => a.TimeUtc);
+        // RepoPath і RememberKey міняє лише людина у вікні — лишаються наші.
+    }
+
+    static readonly string MutexName = @"Local\Skhovok-state-" +
+        Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(Dir).ToUpperInvariant())))[..16];
+
+    void Locked(Action action)
+    {
+        lock (_gate)
+        {
+            using var m = new Mutex(false, MutexName);
+            bool own;
+            try { own = m.WaitOne(TimeSpan.FromSeconds(10)); }
+            catch (AbandonedMutexException) { own = true; }
+            if (!own) throw new IOException("local.json понад 10 с зайнятий іншим процесом Сховку.");
+            try { action(); }
+            finally { m.ReleaseMutex(); }
+        }
+    }
+
+    static LocalState? ReadDisk()
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try { return File.Exists(StatePath) ? JsonSerializer.Deserialize<LocalState>(File.ReadAllBytes(StatePath)) : null; }
+            catch (JsonException ex) { Log.Write("local.json пошкоджено, береться порожній: " + ex.Message); return null; }
+            catch (IOException) when (attempt < 5) { Thread.Sleep(100); } // інший процес саме підміняє файл
+        }
     }
 
     public static AppSettings? LoadSettings()
@@ -232,7 +294,11 @@ public sealed class Session : IDisposable
         try { taken = _mutex.WaitOne(TimeSpan.FromSeconds(2)); }
         catch (AbandonedMutexException) { taken = true; }
         if (!taken) throw new InvalidOperationException($"Зараз уже йде інша операція зі сховищем (можливо, бекап за розкладом). «{what}» — пізніше.");
-        try { return action(); }
+        try
+        {
+            Local.Sync(); // підозри на шифрувальник і дати, записані бекапом за розкладом, поки вікно було відкрите
+            return action();
+        }
         finally { _mutex.ReleaseMutex(); }
     }
 

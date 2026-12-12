@@ -1001,6 +1001,9 @@ internal sealed class MainForm : Form
 
     internal void RefreshOverview()
     {
+        // Бекап за розкладом міг відпрацювати, поки вікно відкрите: його дата й підсумок — у local.json.
+        try { _s.Local.Sync(); }
+        catch (IOException ex) { Log.Write("Огляд: стан із local.json не перечитано — " + ex.Message); }
         var sched = _s.Settings.Schedule;
         var schedOn = Scheduler.IsEnabled();
         var lastOk = _s.Local.LastBackupOk()?.ToLocalTime();
