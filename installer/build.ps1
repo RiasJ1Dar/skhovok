@@ -1,5 +1,6 @@
 # Збірка інсталятора: publish → перевірки → ISCC → перевірка ESET.
-# Запуск: pwsh -File installer\build.ps1   (з будь-якої теки)
+# Запуск: pwsh -File installer\build.ps1   (з будь-якої теки); -NoOta — без каналу самооновлення.
+param([switch]$NoOta)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $props = Join-Path $root 'src\Directory.Build.props'
@@ -46,6 +47,40 @@ if (Test-Path $ecls) {
     Write-Warning "ESET (ecls.exe) не знайдено — антивірусну перевірку НЕ виконано."
 }
 
+# Канал самооновлення у форматі ota-sign (https://github.com/RiasJ1Dar/ota-sign): ті самі файли, що ставить інсталятор,
+# під тими самими іменами. ota-sign кладе блоби в blobs/, а в релізі GitHub тек немає — тому dist\ota-<версія>\ пласка:
+# manifest.json, manifest.sig і <sha512>.bin — усе це вантажиться в реліз поруч з інсталятором.
+if ($NoOta) {
+    Write-Warning 'Канал оновлень НЕ зібрано (-NoOta): такий реліз встановлені програми не побачать.'
+} else {
+    Write-Host '== OTA (ota-sign)'
+    $otaSign = (Get-Command ota-sign -ErrorAction SilentlyContinue).Source
+    if (-not $otaSign) { throw 'Немає ota-sign: cargo install --git https://github.com/RiasJ1Dar/ota-sign --locked' }
+    $secret = if ($env:SKHOVOK_OTA_SECRET) { $env:SKHOVOK_OTA_SECRET } else { Join-Path $HOME '.skhovok-release\skhovok.secret' }
+    if (-not (Test-Path $secret)) { throw "Немає ключа підпису оновлень $secret (ota-sign keygen). Без нього реліз не оновить жодну встановлену програму." }
+    $work = Join-Path $root "dist\ota-work-$version"
+    $flat = Join-Path $root "dist\ota-$version"
+    Remove-Item -Recurse -Force $work, $flat -ErrorAction SilentlyContinue
+    $files = New-Item -ItemType Directory -Force (Join-Path $work 'files')
+    Copy-Item (Join-Path $root 'publish\Skhovok.exe') $files
+    Copy-Item (Join-Path $root 'LICENSE') (Join-Path $files 'LICENSE.txt')
+    Copy-Item (Join-Path $root 'THIRD-PARTY-NOTICES.md') (Join-Path $files 'THIRD-PARTY-NOTICES.txt')
+    & $otaSign publish --source $files --out (Join-Path $work 'channel') --app Skhovok --version $version --secret $secret
+    if ($LASTEXITCODE -ne 0) { throw "ota-sign publish завершився з кодом $LASTEXITCODE" }
+    New-Item -ItemType Directory -Force $flat | Out-Null
+    Copy-Item (Join-Path $work 'channel\manifest.json'), (Join-Path $work 'channel\manifest.sig') $flat
+    Copy-Item (Join-Path $work 'channel\blobs\*.bin') $flat
+    Remove-Item -Recurse -Force $work
+    # ⚠️ Запобіжник: перевірити канал САМЕ тим exe, що йде в реліз, — його вшитим ключем. Ключ підпису міг розійтися
+    # з вшитим, і тоді оновлення мовчки відкидалось би в кожного (так було в TwitchDropFarm два тижні).
+    & (Join-Path $root 'publish\Skhovok.exe') update --verify $flat $version | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Канал оновлень не проходить перевірку програмою (код $LASTEXITCODE) — реліз не публікувати." }
+}
+
 $h = (Get-FileHash $setup -Algorithm SHA256).Hash
 Write-Host "== Готово: $setup"
 Write-Host "   $([math]::Round((Get-Item $setup).Length / 1MB, 1)) МБ, SHA-256 $h"
+if (-not $NoOta) {
+    Write-Host "   Канал оновлень: $flat — у реліз v$version разом з інсталятором:"
+    Write-Host "   gh release create v$version dist/Skhovok-Setup-$version.exe dist/ota-$version/* --title ""Сховок $version"" --notes-file <нотатки>"
+}

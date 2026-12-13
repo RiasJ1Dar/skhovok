@@ -44,6 +44,16 @@ internal sealed class MainForm : Form
     private readonly Button _guardOk = Ui.Secondary("Це мої зміни — зняти тривогу");
     private readonly FlowLayoutPanel _guardRow = Ui.Row();
 
+    // оновлення програми
+    private readonly FlowLayoutPanel _updateRow = Ui.Row();
+    private readonly Label _updateText = Ui.Text("", 10f, FontStyle.Bold, Ui.Accent);
+    private readonly Button _updateGo = Ui.Primary("Оновити");
+    private readonly Button _updateNotes = Ui.Secondary("Що нового");
+    private readonly Label _updateStatus = Ui.Text("", color: Ui.Muted);
+    private readonly System.Windows.Forms.Timer _updateTimer = new() { Interval = 12 * 3600 * 1000 };
+    private Core.Update.UpdateOffer? _offer;
+    private bool _checkingUpdate;
+
     // швидкість і скільки лишилось
     private readonly Stopwatch _clock = new();
     private RateMeter _readRate = new(), _upRate = new();
@@ -135,6 +145,16 @@ internal sealed class MainForm : Form
             catch (InvalidOperationException ex) { Log.Write("Не вдалося оновити задачу розкладу: " + ex.Message); }
             if (_s.Settings.AutoDiscover.Enabled) DiscoverSources(manual: false);
             RefreshOverview();
+            _ = Task.Run(UpdateFlow.AfterStart);
+            if (UpdateFlow.AutoCheckAllowed)
+            {
+                // Не одразу: спершу вікно, автопошук тек і огляд. Далі — раз на 12 годин, поки вікно відкрите.
+                var first = new System.Windows.Forms.Timer { Interval = 5000 };
+                first.Tick += (_, _) => { first.Stop(); first.Dispose(); CheckForUpdates(manual: false); };
+                first.Start();
+                _updateTimer.Tick += (_, _) => CheckForUpdates(manual: false);
+                _updateTimer.Start();
+            }
             // Вхід зроблено версією, що ще не запам'ятовувала адресу акаунта, — дізнатись один раз у фоні.
             if (StorageLocation.IsDrive(_s.Local.RepoPath) && StorageLocation.Account is null &&
                 string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SKHOVOK_HOME")))
@@ -165,7 +185,8 @@ internal sealed class MainForm : Form
                                  "• Пароль перетворюється на ключ через Argon2id; цілісність кожного файлу — ДСТУ 7564 «Купина-512».\n" +
                                  "• Без пароля або ключа відновлення копії не прочитає ніхто — ні Google, ні автор програми.\n" +
                                  "• Програма звертається в мережу лише до Google: вхід (у браузері — пароля Google програма не бачить) " +
-                                 "і Google Drive, де вона бачить тільки створені нею файли.", color: Ui.Muted));
+                                 "і Google Drive, де вона бачить тільки створені нею файли, — і до GitHub по оновлення самої програми " +
+                                 "(без жодних ваших даних; кожне оновлення підписано ключем Сховка і перевіряється перед встановленням).", color: Ui.Muted));
 
         col.Controls.Add(Ui.Text("На цьому комп'ютері", 11f, FontStyle.Bold));
         var signedIn = StorageLocation.LoadToken() is not null;
@@ -191,6 +212,13 @@ internal sealed class MainForm : Form
         source.Click += (_, _) => Process.Start(new ProcessStartInfo(AppInfo.Source) { UseShellExecute = true });
         row.Controls.AddRange([openDir, site, source, copy]);
         col.Controls.Add(row);
+
+        var updRow = Ui.Row();
+        var checkUpd = Ui.Secondary("Перевірити оновлення");
+        checkUpd.Click += (_, _) => CheckForUpdates(manual: true);
+        _updateStatus.Margin = new Padding(0, 12, 0, 4);
+        updRow.Controls.AddRange([checkUpd, _updateStatus]);
+        col.Controls.Add(updRow);
 
         col.Controls.Add(Ui.Text("Ліцензія", 11f, FontStyle.Bold));
         col.Controls.Add(Ui.Text("Вільна програма під GNU GPL версії 3: її можна використовувати, змінювати й поширювати, " +
@@ -292,6 +320,17 @@ internal sealed class MainForm : Form
         _guardRow.Controls.AddRange([_guardDiff, _guardOk]);
         _guardRow.Visible = false;
         col.Controls.Add(_guardRow);
+
+        _updateText.Margin = new Padding(0, 12, 12, 4);
+        _updateGo.Click += (_, _) => StartUpdate();
+        _updateNotes.Click += (_, _) =>
+        {
+            if (_offer is not null) Process.Start(new ProcessStartInfo(_offer.Page.AbsoluteUri) { UseShellExecute = true });
+        };
+        _updateRow.Controls.AddRange([_updateText, _updateGo, _updateNotes]);
+        _updateRow.Visible = false;
+        _lockWhileBusy.Add(_updateGo);
+        col.Controls.Add(_updateRow);
 
         var row = Ui.Row();
         var backup = Ui.Primary("Зробити бекап зараз");
@@ -1369,6 +1408,74 @@ internal sealed class MainForm : Form
         using var f = new Form { Text = "Помилки знімка " + _openSnap.Name, Size = new Size(900, 500), StartPosition = FormStartPosition.CenterParent };
         f.Controls.Add(new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, Dock = DockStyle.Fill, Text = text, Font = new Font("Consolas", 9f) });
         f.ShowDialog(this);
+    }
+
+    // ───────────── оновлення програми ─────────────
+
+    private void CheckForUpdates(bool manual)
+    {
+        if (_checkingUpdate) return;
+        _checkingUpdate = true;
+        if (manual) _updateStatus.Text = "Перевіряю…";
+        this.OffUi(UpdateFlow.Check).ContinueWith(t =>
+        {
+            _checkingUpdate = false;
+            if (IsDisposed) return;
+            if (t.Exception is { } ex)
+            {
+                var msg = ex.InnerException?.Message ?? ex.Message;
+                // Без мережі чи з GitHub недоступним — не привід для вікна з помилкою; але в журнал — завжди.
+                Log.Write("Перевірка оновлення: " + msg);
+                if (manual) _updateStatus.Text = "Не вдалося перевірити: " + msg;
+                return;
+            }
+            ShowUpdateOffer(t.Result);
+            if (_offer is not null && !manual) Log.Write($"Доступне оновлення {_offer.Version.ToString(3)}.");
+            if (manual)
+                _updateStatus.Text = _offer is null
+                    ? $"Встановлено найновішу версію ({AppInfo.Version})."
+                    : $"Доступна {_offer.Version.ToString(3)} — кнопка «Оновити» на вкладці «Огляд».";
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    /// <summary>Показати (або сховати) пропозицію оновлення на «Огляді». Окремо — щоб її видно було і в знімках GUI.</summary>
+    internal void ShowUpdateOffer(Core.Update.UpdateOffer? offer)
+    {
+        _offer = offer;
+        _updateRow.Visible = offer is not null;
+        if (offer is not null)
+            _updateText.Text = $"Доступна нова версія Сховка — {offer.Version.ToString(3)}" +
+                               (offer.Bytes > 0 ? $" ({Format.Bytes(offer.Bytes)})." : ".");
+    }
+
+    private void StartUpdate()
+    {
+        if (_offer is not { } offer || _busy) return;
+        if (UpdateFlow.Obstacle() is { } why)
+        {
+            Ui.Error(this, why);
+            return;
+        }
+        var v = offer.Version.ToString(3);
+        RunOp($"Оновлення до {v}", (p, ct) =>
+        {
+            p.Phase = $"Завантажую Сховок {v}…";
+            Interlocked.Exchange(ref p.BytesTotal, Math.Max(1, offer.Bytes));
+            UpdateFlow.Stage(offer, (done, total) =>
+            {
+                Interlocked.Exchange(ref p.BytesTotal, Math.Max(1, total));
+                Interlocked.Exchange(ref p.BytesDone, done);
+            }, ct);
+            p.Info($"Завантажено {Format.Bytes(offer.Bytes)}; підпис маніфесту і SHA-512 кожного файлу збіглися.");
+            p.Phase = "Перезапускаю нову версію…";
+            UpdateFlow.SwapAndRestart(offer, []);
+            return $"Сховок оновлено до {v} — нова версія вже запущена.";
+        }, afterOk: () => BeginInvoke(() =>
+        {
+            // Після RunOp (він ще оновлює огляд) — закрити: нова версія вже працює і показує своє вікно.
+            FormClosing -= OnClosing;
+            Close();
+        }));
     }
 
     private void OnClosing(object? sender, FormClosingEventArgs e)

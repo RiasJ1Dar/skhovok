@@ -24,6 +24,7 @@ var checks = CryptoChecks.All()
     .Concat(GDriveChecks.All())
     .Concat(DiscoveryChecks.All())
     .Concat(StateChecks.All())
+    .Concat(UpdateChecks.All())
     .Where(c => only is null || c.Name.Contains(only, StringComparison.OrdinalIgnoreCase))
     .ToList();
 

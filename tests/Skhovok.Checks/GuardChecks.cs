@@ -22,6 +22,7 @@ public static class GuardChecks
         yield return ("Сторож: масове перейменування в .locked — тривога; мало файлів, вимкнено чи вищий поріг — тихо", GuardRename);
         yield return ("Друга копія: файл у файл, відкривається паролем, відновлення збігається; застаріле видаляється", MirrorRoundTrip);
         yield return ("Друга копія: пошкоджений файл сховища не переноситься; чужа чи непорожня тека — відмова", MirrorRefuses);
+        yield return ("Бекапи в одну секунду: новий знімок завжди найновіший, чистка лишає саме його", SameSecondBackups);
         yield return ("Швидкість за ковзним вікном, залишок часу; пошук за частиною шляху і шаблоном", RateAndSearch);
         yield return ("Нові налаштування: значення за замовчуванням, старий settings.json, перепаковка раз на 30 днів", NewSettingsDefaults);
     }
@@ -41,6 +42,24 @@ public static class GuardChecks
 
     static Snapshot Backup(Repository repo, FileCache cache, params SourceSetting[] src) =>
         new BackupEngine(repo, cache, new BackupProgress()).Run(src);
+
+    /// <summary>Ім'я знімка точне до секунди: раніше два бекапи в одну секунду впорядковувались за випадковим суфіксом.</summary>
+    static void SameSecondBackups()
+    {
+        using var b = new Box();
+        b.Files(3);
+        using var repo = b.NewRepo();
+        var cache = FileCache.InMemory();
+        var made = new List<string>();
+        for (int i = 0; i < 4; i++)
+        {
+            File.WriteAllBytes(b.F(0), RandomNumberGenerator.GetBytes(100));
+            made.Add(Backup(repo, cache, b.Src).Name);
+        }
+        Assert.Equal(string.Join("|", made), string.Join("|", Snapshot.List(repo)), "порядок знімків — порядок бекапів");
+        new PruneEngine(repo, new BackupProgress()).Run(new RetentionPolicy { KeepLast = 1, KeepWeekly = 0 });
+        Assert.Equal(made[^1], Snapshot.List(repo).Single(), "чистка лишила саме останній бекап");
+    }
 
     static void DiffCounts()
     {

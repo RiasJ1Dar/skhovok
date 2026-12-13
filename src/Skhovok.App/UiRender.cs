@@ -82,7 +82,7 @@ internal static class UiRender
                 steps.Enqueue(() => { });
             }
             steps.Enqueue(() => Snap(main, Path.Combine(outDir, $"{idx + 2}-{tabs.TabPages[idx].Text}.png")));
-            if (tabs.TabPages[idx].Text == "Обслуговування")
+            if (tabs.TabPages[idx].Text is "Обслуговування" or "Про програму")
             {
                 steps.Enqueue(() => tabs.TabPages[idx].AutoScrollPosition = new Point(0, 10_000));
                 steps.Enqueue(() => Snap(main, Path.Combine(outDir, $"{idx + 2}-{tabs.TabPages[idx].Text}-низ.png")));
@@ -97,6 +97,14 @@ internal static class UiRender
         steps.Enqueue(() => { session.AcknowledgeGuard(); main.RefreshOverview(); tabs.SelectedIndex = 0; });
         steps.Enqueue(() => { });
         steps.Enqueue(() => Snap(main, Path.Combine(outDir, "9-огляд-після-зняття-тривоги.png")));
+        // Пропозиція оновлення — без мережі: штучна, лише щоб побачити банер.
+        steps.Enqueue(() =>
+        {
+            var f = new Core.Update.OtaFile("Skhovok.exe", new string('0', 128), 54_523_914);
+            main.ShowUpdateOffer(new(new(2, "Skhovok", "0.6.1", [f]), [f], new Uri(AppInfo.Source + "/releases/tag/v0.6.1")));
+        });
+        steps.Enqueue(() => { });
+        steps.Enqueue(() => Snap(main, Path.Combine(outDir, "10-огляд-оновлення.png")));
         steps.Enqueue(main.Close);
         var timer = new System.Windows.Forms.Timer { Interval = 400 };
         timer.Tick += (_, _) => { if (steps.Count > 0) steps.Dequeue()(); else timer.Stop(); };

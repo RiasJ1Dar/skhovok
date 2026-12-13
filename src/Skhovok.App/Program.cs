@@ -8,6 +8,18 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        // Запущено старою версією після підміни файлів: підтвердити, що нова версія працює, і далі — як звичайно.
+        if (args.Length >= 2 && args[0] == "--after-update")
+        {
+            UpdateFlow.SignalStarted(args[1]);
+            args = args[2..];
+        }
+        if (args.Length > 0 && args[0] == "update")
+        {
+            AttachConsole(-1);
+            UpdateFlow.AfterStart();
+            return UpdateCommand.Run(args[1..]);
+        }
         if (args.Length > 0 && args[0] is "backup" or "check" or "restore")
             return RunCommand(args);
         if (args.Length > 0 && args[0] == "gdrive")

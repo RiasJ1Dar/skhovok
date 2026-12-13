@@ -139,9 +139,14 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
         }
 
         progress.Phase = "Запис знімка";
+        // Ім'я — секунда + випадковий суфікс, а «найновіший» і чистка версій сортують за іменем. Два бекапи в одну секунду
+        // впорядкувались би навмання, і чистка могла б лишити старий знімок замість нового. Тому ім'я завжди після останнього.
+        var nameTime = started;
+        if (Snapshot.List(repo).LastOrDefault() is { } last && Snapshot.TimeFromName(last) >= started.AddTicks(-(started.Ticks % TimeSpan.TicksPerSecond)))
+            nameTime = Snapshot.TimeFromName(last).AddSeconds(1);
         var snap = new Snapshot
         {
-            Name = RepoPaths.NewTimedName(started),
+            Name = RepoPaths.NewTimedName(nameTime),
             TimeUtc = started,
             Host = Environment.MachineName,
             User = Environment.UserName,

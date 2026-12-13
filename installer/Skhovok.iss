@@ -24,8 +24,9 @@ VersionInfoDescription=Сховок — зашифровані резервні 
 DefaultDirName={autopf}\Skhovok
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
-; Встановлення для всіх (Program Files, потрібні права адміністратора) або лише для себе — вибір у діалозі.
-PrivilegesRequired=admin
+; Типово — лише для себе (без прав адміністратора): тоді програма оновлюється сама (OTA, UpdateFlow).
+; Для всіх (Program Files) — вибір у діалозі; такі встановлення оновлюються інсталятором.
+PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -68,6 +69,10 @@ Root: HKA; Subkey: "Software\Classes\*\shell\SkhovokHash\command"; ValueType: st
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Запустити Сховок"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+; Залишки самооновлення: попередні файли, які ще не встигли прибрати.
+Type: files; Name: "{app}\*.old"
 
 [UninstallRun]
 ; Задача планувальника вказує на exe, якого після видалення не буде — прибрати її.
