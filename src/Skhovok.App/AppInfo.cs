@@ -22,4 +22,7 @@ internal static class AppInfo
     public static string Title(string what) => (ShowVersionInTitle ? $"Сховок {Version}" : "Сховок") + " — " + what;
 
     public const string Site = "https://tertipliatsky.github.io/skhovok-site/";
+
+    /// <summary>Вихідний код — GPL вимагає вказати, де його взяти.</summary>
+    public const string Source = "https://github.com/Tertipliatsky/skhovok";
 }

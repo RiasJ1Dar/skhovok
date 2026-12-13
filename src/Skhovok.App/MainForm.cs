@@ -187,10 +187,19 @@ internal sealed class MainForm : Form
                               $".NET {Environment.Version}\nСховище: {(StorageLocation.IsDrive(_s.Local.RepoPath) ? "Google Drive (API)" : "тека")}");
             _phase.Text = "Відомості про версію скопійовано — без пароля, ключа і ваших шляхів.";
         };
-        row.Controls.AddRange([openDir, site, copy]);
+        var source = Ui.Secondary("Вихідний код");
+        source.Click += (_, _) => Process.Start(new ProcessStartInfo(AppInfo.Source) { UseShellExecute = true });
+        row.Controls.AddRange([openDir, site, source, copy]);
         col.Controls.Add(row);
 
-        col.Controls.Add(Ui.Text($"© {DateTime.Now.Year} Tertipliatsky. .NET {Environment.Version}, " +
+        col.Controls.Add(Ui.Text("Ліцензія", 11f, FontStyle.Bold));
+        col.Controls.Add(Ui.Text("Вільна програма під GNU GPL версії 3: її можна використовувати, змінювати й поширювати, " +
+                                 "але змінені версії мають лишатися відкритими під тією ж ліцензією. Без жодних гарантій. " +
+                                 $"Тексти ліцензій (LICENSE.txt, THIRD-PARTY-NOTICES.txt) лежать поруч із програмою; код — {AppInfo.Source}\n" +
+                                 "Сховок не є сертифікованим засобом криптографічного захисту інформації — він для особистих " +
+                                 "резервних копій, а не для службової чи державної інформації.", color: Ui.Muted));
+
+        col.Controls.Add(Ui.Text($"© 2026 Tertipliatsky. .NET {Environment.Version}, " +
                                  $"{System.Runtime.InteropServices.RuntimeInformation.OSDescription}.", 8.75f, color: Ui.Muted));
         page.Controls.Add(col);
         return page;
