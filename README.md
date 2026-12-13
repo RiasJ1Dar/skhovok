@@ -62,6 +62,18 @@ stdio, на офіційному C# SDK. Говорить ревізією 2026-
 claude mcp add --scope user skhovok -- "C:\Program Files\Skhovok\Skhovok.exe" mcp
 ```
 
+У цьому репозиторії вже лежить [`.mcp.json`](.mcp.json) — Claude Code, відкритий у клоні, сам
+запропонує ввімкнути сервер. Для Claude Desktop (і інших клієнтів з таким самим форматом) —
+той самий блок у `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "skhovok": { "command": "C:\\Program Files\\Skhovok\\Skhovok.exe", "args": ["mcp"] }
+  }
+}
+```
+
 | Інструмент | Що робить |
 |---|---|
 | `status`, `log` | стан: останній бекап, розклад, тривога сторожа, перевірки; журнал |

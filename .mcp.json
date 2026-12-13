@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "skhovok": {
+      "type": "stdio",
+      "command": "C:\\Program Files\\Skhovok\\Skhovok.exe",
+      "args": ["mcp"]
+    }
+  }
+}
