@@ -124,14 +124,16 @@ public static class CryptoChecks
         Directory.CreateDirectory(dir);
         try
         {
-            var a = Path.Combine(dir, "акт.txt");
+            // Латинські імена: EXLIBRIS пише ім'я в кодовій сторінці ANSI самої Windows (як «Екслібрис»), а на
+            // англійській Windows (GitHub Actions — 1252) кирилиця в ній не записується — це очікувана відмова.
+            var a = Path.Combine(dir, "akt.txt");
             File.WriteAllBytes(a, RandomNumberGenerator.GetBytes(100_000));
             File.SetLastWriteTime(a, new DateTime(2026, 11, 21, 10, 30, 0));
             var k1 = FileHasher.ComputeFile(a, ["EXLIBRIS"])[0].Hex;
             Assert.True(System.Text.RegularExpressions.Regex.IsMatch(k1, "^[0-9A-HK-NP-Z]{4}-[0-9A-HK-NP-Z]{4}$"), "формат XXXX-XXXX: " + k1);
             Assert.Equal(k1, FileHasher.ComputeFile(a, ["EXLIBRIS"])[0].Hex, "детермінований");
             Assert.Equal(HashMatch.Match, FileHasher.Compare(k1.Replace("-", "").ToLowerInvariant(), new HashResult("EXLIBRIS", k1)), "звірка без дефіса й регістру");
-            var b = Path.Combine(dir, "акт2.txt");
+            var b = Path.Combine(dir, "akt2.txt");
             File.Copy(a, b);
             File.SetLastWriteTime(b, File.GetLastWriteTime(a));
             Assert.True(k1 != FileHasher.ComputeFile(b, ["EXLIBRIS"])[0].Hex, "інше ім'я — інша КС (метадані входять)");
