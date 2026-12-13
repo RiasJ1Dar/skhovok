@@ -16,8 +16,11 @@ public sealed record OtaManifest(int Format, string App, string Version, IReadOn
         ?? throw new InvalidDataException($"Незрозуміла версія в маніфесті: «{Version}».");
 }
 
-/// <summary>Що треба для оновлення: нова версія і лише ті файли, що відрізняються від встановлених.</summary>
-public sealed record UpdateOffer(OtaManifest Manifest, IReadOnlyList<OtaFile> ToFetch, Uri Page)
+/// <summary>
+/// Що треба для оновлення: нова версія і лише ті файли, що відрізняються від встановлених. Сирий маніфест і підпис —
+/// щоб процес з правами адміністратора (підміна в Program Files) перевірив їх сам, а не повірив звичайному.
+/// </summary>
+public sealed record UpdateOffer(OtaManifest Manifest, IReadOnlyList<OtaFile> ToFetch, Uri Page, byte[] ManifestBody, string Signature)
 {
     public Version Version => Manifest.ParsedVersion;
     public long Bytes => ToFetch.Sum(f => f.Size);
@@ -181,13 +184,15 @@ public sealed class Updater : IDisposable
             throw new CryptographicException("Підпис маніфесту оновлення не збігся з ключем Сховка — оновлення не ставлю.");
         var m = ParseManifest(body);
         if (!IsNewer(m.ParsedVersion, current)) return null;
-        var fetch = m.Files.Where(f =>
-        {
-            var local = SafeJoin(installDir, f.Path);
-            return !File.Exists(local) || new FileInfo(local).Length != f.Size || Sha512Hex(local) != f.Sha512;
-        }).ToList();
-        return new UpdateOffer(m, fetch, _channel.Page(m.ParsedVersion));
+        return new UpdateOffer(m, Differing(m, installDir), _channel.Page(m.ParsedVersion), body, sig.Trim());
     }
+
+    /// <summary>Файли маніфесту, яких у теці програми немає або вони інші (за розміром чи SHA-512).</summary>
+    public static IReadOnlyList<OtaFile> Differing(OtaManifest m, string installDir) => m.Files.Where(f =>
+    {
+        var local = SafeJoin(installDir, f.Path);
+        return !File.Exists(local) || new FileInfo(local).Length != f.Size || Sha512Hex(local) != f.Sha512;
+    }).ToList();
 
     /// <summary>
     /// Завантажити потрібні файли у <paramref name="stageDir"/> (під їхніми шляхами з маніфесту) і звірити SHA-512.

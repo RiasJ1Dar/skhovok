@@ -24,10 +24,13 @@ VersionInfoDescription=Сховок — зашифровані резервні 
 DefaultDirName={autopf}\Skhovok
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
-; Типово — лише для себе (без прав адміністратора): тоді програма оновлюється сама (OTA, UpdateFlow).
-; Для всіх (Program Files) — вибір у діалозі; такі встановлення оновлюються інсталятором.
-PrivilegesRequired=lowest
+; Типово — для всіх, у Program Files (exe захищений від запису звичайними програмами). Самооновлення там іде
+; з дозволом адміністратора (UAC) — див. UpdateFlow. «Лише для мене» — вибір у діалозі, оновлюється без UAC.
+PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog
+; Не успадковувати режим попереднього встановлення: 0.5.x і 0.6.0-пре ставились «лише для мене» в AppData —
+; тепер типово Program Files, а стара установка прибирається (PrepareToInstall нижче).
+UsePreviousPrivileges=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
@@ -68,7 +71,10 @@ Root: HKA; Subkey: "Software\Classes\*\shell\SkhovokHash"; ValueType: string; Va
 Root: HKA; Subkey: "Software\Classes\*\shell\SkhovokHash\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExe}"" hash --gui ""%1"""; Tasks: contextmenu
 
 [Run]
-Filename: "{app}\{#AppExe}"; Description: "Запустити Сховок"; Flags: nowait postinstall skipifsilent
+; Від імені користувача (не адміністратора): задача розкладу — на новий шлях програми. Стару міг прибрати
+; деінсталятор попередньої установки «лише для мене»; що розклад був увімкнений, програма знає з налаштувань.
+Filename: "{app}\{#AppExe}"; Parameters: "schedule --repair"; StatusMsg: "Відновлюю розклад бекапів…"; Flags: runhidden runasoriginaluser waituntilterminated
+Filename: "{app}\{#AppExe}"; Description: "Запустити Сховок"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallDelete]
 ; Залишки самооновлення: попередні файли, які ще не встигли прибрати.
@@ -79,6 +85,27 @@ Type: files; Name: "{app}\*.old"
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""{#TaskName}"" /F"; Flags: runhidden; RunOnceId: "DelSchedTask"
 
 [Code]
+const
+  UninstKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F1B2D4E-9C3A-4E7B-8A51-2D0C7E9F4B13}_is1';
+
+{ Встановлення для всіх, а є стара установка «лише для мене» (AppData\Local\Programs) — тихо прибрати її, інакше
+  в системі лишились би дві програми і дві задачі розкладу. Налаштування, ключ і журнали в %LOCALAPPDATA%\Skhovok
+  тихий деінсталятор не чіпає; задачу розкладу [Run] вище відновить на новий шлях. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Uninst, Loc: String;
+  Code: Integer;
+begin
+  Result := '';
+  if not IsAdminInstallMode then Exit;
+  if not RegQueryStringValue(HKCU, UninstKey, 'UninstallString', Uninst) then Exit;
+  RegQueryStringValue(HKCU, UninstKey, 'InstallLocation', Loc);
+  Log('Знайдено установку «лише для мене»: ' + Loc + ' — прибираю: ' + Uninst);
+  if not Exec(RemoveQuotes(Uninst), '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    Result := 'Не вдалося прибрати попередню установку Сховка «лише для мене» (' + Loc + ', код ' + IntToStr(Code) + '). ' +
+              'Видаліть її в «Параметри → Програми» і запустіть інсталятор знову. Бекапи й налаштування від цього не постраждають.';
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Dir: String;

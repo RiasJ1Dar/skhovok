@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Microsoft.Win32;
 using Skhovok.Core.Update;
 
@@ -7,6 +9,15 @@ namespace Skhovok.App;
 /// <summary>
 /// Оновлення програми через канал ota-sign (див. Core/Update). Тут — те, що залежить від Windows і процесу:
 /// де лежить програма, чи можна туди писати, перезапуск із підтвердженням і відкат.
+///
+/// Два шляхи:
+/// <list type="bullet">
+/// <item>тека програми дає писати (встановлення «лише для мене») — підміна цим самим процесом, нова версія
+/// мусить за хвилину підтвердити запуск, інакше відкат;</item>
+/// <item>Program Files — підміну робить встановлений exe з правами адміністратора (UAC): він сам наново перевіряє
+/// підпис маніфесту вшитим ключем і що версія новіша, копіює з хешуванням на льоту, пробно запускає нову версію
+/// (<c>--self-check</c>) і відкочує, якщо та не стартує. Звичайному процесу він не вірить ні в чому.</item>
+/// </list>
 /// </summary>
 internal static class UpdateFlow
 {
@@ -17,7 +28,9 @@ internal static class UpdateFlow
     public static Version Current => Updater.ParseVersion(AppInfo.Version) ?? new Version(0, 0, 0);
 
     static string UpdatesDir => Path.Combine(LocalState.Dir, "updates");
+    /// <summary>Тека завантаження версії: manifest.json, manifest.sig і files\ з новими файлами.</summary>
     static string StageDir(Version v) => Path.Combine(UpdatesDir, v.ToString(3));
+    static string FilesDir(string stageDir) => Path.Combine(stageDir, "files");
     static string CleanupList => Path.Combine(UpdatesDir, "cleanup.txt");
 
     /// <summary>
@@ -38,43 +51,64 @@ internal static class UpdateFlow
         return u.CheckAsync(Current, InstallDir).GetAwaiter().GetResult();
     }
 
-    /// <summary>Чому оновитись самій не вийде (і що зробити людині), або null — можна.</summary>
-    public static string? Obstacle()
+    /// <summary>Одночасно — лише одне оновлення на ПК (друге вікно чи командний рядок).</summary>
+    static readonly Mutex UpdateLock = new(false, @"Local\Skhovok-update");
+
+    /// <summary>Чи може цей процес писати в теку програми (ні — Program Files, потрібен UAC).</summary>
+    public static bool CanWriteInstallDir()
     {
-        var me = Environment.ProcessId;
-        var others = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(ExePath)).Where(p => p.Id != me).ToList();
-        foreach (var p in others) p.Dispose();
-        if (others.Count > 0)
-            return "Зараз працює ще один Сховок (бекап за розкладом або друге вікно). Дочекайтесь, поки він завершиться, і спробуйте знову.";
         try
         {
             var probe = Path.Combine(InstallDir, ".skhovok-write-test");
             File.WriteAllText(probe, "");
             File.Delete(probe);
+            return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return "Сховок встановлено для всіх користувачів (у Program Files), і без прав адміністратора програма не може себе оновити. " +
-                   "Завантажте інсталятор нової версії зі сторінки релізу — або перевстановіть «лише для мене», тоді оновлення ставитимуться самі.";
-        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    /// <summary>Чому оновитись зараз не вийде, або null — можна.</summary>
+    public static string? Obstacle()
+    {
+        bool free;
+        try { free = UpdateLock.WaitOne(0); }
+        catch (AbandonedMutexException) { free = true; }
+        if (!free) return "Оновлення вже йде (в іншому вікні Сховка чи з командного рядка).";
+        UpdateLock.ReleaseMutex();
         return null;
     }
 
-    /// <summary>Завантажити й перевірити файли нової версії. Прогрес — у байтах.</summary>
+    /// <summary>Завантажити й перевірити файли нової версії, поруч — підписаний маніфест. Прогрес — у байтах.</summary>
     public static void Stage(UpdateOffer offer, Action<long, long>? progress, CancellationToken ct)
     {
+        var dir = StageDir(offer.Version);
         using var u = new Updater(Channel);
-        u.StageAsync(offer, StageDir(offer.Version), progress, ct).GetAwaiter().GetResult();
+        u.StageAsync(offer, FilesDir(dir), progress, ct).GetAwaiter().GetResult();
+        File.WriteAllBytes(Path.Combine(dir, "manifest.json"), offer.ManifestBody);
+        File.WriteAllText(Path.Combine(dir, "manifest.sig"), offer.Signature);
     }
 
     /// <summary>
-    /// Підмінити файли і запустити нову версію з <paramref name="args"/>. Нова мусить за хвилину підтвердити запуск
-    /// (іменована подія); інакше її зупинено, старі файли повернуто, і кидається виняток. Після успіху — виходити.
+    /// Підмінити файли і запустити нову версію з <paramref name="args"/>. Помилка — виняток, а старі файли на місці.
+    /// Після успіху — виходити: нова версія вже працює.
     /// </summary>
     public static void SwapAndRestart(UpdateOffer offer, IEnumerable<string> args)
     {
-        if (Obstacle() is { } why) throw new InvalidOperationException(why);
-        var swapped = UpdateSwap.Apply(StageDir(offer.Version), InstallDir, offer.ToFetch);
+        bool taken;
+        try { taken = UpdateLock.WaitOne(0); }
+        catch (AbandonedMutexException) { taken = true; }
+        if (!taken) throw new InvalidOperationException("Оновлення вже йде (в іншому вікні Сховка чи з командного рядка).");
+        try
+        {
+            if (CanWriteInstallDir()) SwapHere(offer, args);
+            else SwapElevated(offer, args);
+        }
+        finally { UpdateLock.ReleaseMutex(); }
+    }
+
+    static void SwapHere(UpdateOffer offer, IEnumerable<string> args)
+    {
+        var swapped = UpdateSwap.Apply(FilesDir(StageDir(offer.Version)), InstallDir, offer.ToFetch);
         // Список .old — ДО запуску: нова версія прибирає їх одразу, як стара завершиться.
         Directory.CreateDirectory(UpdatesDir);
         File.WriteAllLines(CleanupList, UpdateSwap.OldFiles(swapped));
@@ -96,7 +130,7 @@ internal static class UpdateFlow
                 if (DateTime.UtcNow > deadline) { problem = "нова версія за хвилину не підтвердила запуск"; break; }
             }
         }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
         {
             problem = "нова версія не запускається: " + ex.Message;
         }
@@ -113,6 +147,116 @@ internal static class UpdateFlow
         p?.Dispose();
         Log.Write($"Оновлено {Current.ToString(3)} → {offer.Version.ToString(3)}: файлів {offer.ToFetch.Count}; нова версія підтвердила запуск.");
     }
+
+    // Коди процесу з правами адміністратора (update --apply-elevated).
+    const int ElevatedOk = 0, ElevatedFailed = 2, ElevatedBadSignature = 3, ElevatedNotNewer = 4, ElevatedRolledBack = 5;
+
+    static void SwapElevated(UpdateOffer offer, IEnumerable<string> args)
+    {
+        var stage = StageDir(offer.Version);
+        // Лапки навколо шляху: у ньому кирилиця й пробіли; лапок і кінцевого «\» у ньому не буває.
+        var psi = new ProcessStartInfo(ExePath, $"update --apply-elevated \"{stage}\"")
+        {
+            UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = InstallDir,
+        };
+        int code;
+        try
+        {
+            using var p = Process.Start(psi) ?? throw new InvalidOperationException("Windows не запустив оновлення з правами адміністратора.");
+            p.WaitForExit();
+            code = p.ExitCode;
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) // ERROR_CANCELLED: у вікні UAC натиснули «Ні»
+        {
+            throw new OperationCanceledException("Оновлення скасовано: без дозволу адміністратора програму в Program Files не оновити.");
+        }
+        var v = offer.Version.ToString(3);
+        if (code != ElevatedOk)
+            throw new InvalidOperationException(code switch
+            {
+                ElevatedBadSignature => $"Оновлення до {v} відхилено: підпис не збігся з ключем Сховка. Нічого не змінено.",
+                ElevatedNotNewer => $"Оновлення до {v} відхилено: версія не новіша за встановлену. Нічого не змінено.",
+                ElevatedRolledBack => $"Оновлення до {v} не вдалося — нова версія не запустилась, повернуто {Current.ToString(3)}. Подробиці — у журналі.",
+                _ => $"Оновлення до {v} не вдалося (код {code}); старі файли на місці. Подробиці — у журналі.",
+            });
+        var start = new ProcessStartInfo(ExePath) { UseShellExecute = false, WorkingDirectory = InstallDir };
+        foreach (var a in args) start.ArgumentList.Add(a);
+        Process.Start(start)?.Dispose();
+        Log.Write($"Оновлено {Current.ToString(3)} → {v} (Program Files, з дозволом адміністратора): файлів {offer.ToFetch.Count}.");
+    }
+
+    /// <summary>
+    /// <c>update --apply-elevated &lt;тека&gt;</c> — запускається з правами адміністратора тим exe, що вже лежить у Program Files.
+    /// Тека завантаження належить звичайному користувачу, тож тут перевіряється все наново: підпис вшитим ключем,
+    /// що версія новіша за мою (стару підписану версію підсунути не вийде), хеш кожного файлу — під час копіювання.
+    /// </summary>
+    public static int ApplyElevated(string stageDir)
+    {
+        try
+        {
+            stageDir = Path.GetFullPath(stageDir);
+            var body = File.ReadAllBytes(Path.Combine(stageDir, "manifest.json"));
+            var sig = File.ReadAllText(Path.Combine(stageDir, "manifest.sig")).Trim();
+            if (!Updater.VerifyManifest(body, sig, Updater.ReleaseKey))
+            {
+                Log.Write($"Оновлення (адміністратор): підпис маніфесту в {stageDir} не збігся з ключем — нічого не змінено.");
+                return ElevatedBadSignature;
+            }
+            var m = Updater.ParseManifest(body);
+            if (!Updater.IsNewer(m.ParsedVersion, Current))
+            {
+                Log.Write($"Оновлення (адміністратор): {m.Version} не новіша за {Current.ToString(3)} — нічого не змінено.");
+                return ElevatedNotNewer;
+            }
+            var swapped = UpdateSwap.Apply(FilesDir(stageDir), InstallDir, Updater.Differing(m, InstallDir));
+            if (SelfCheck(m.ParsedVersion) is { } problem)
+            {
+                UpdateSwap.Rollback(swapped);
+                Log.Write($"Оновлення до {m.Version} відкочено: {problem}.");
+                return ElevatedRolledBack;
+            }
+            // .old зайнятий процесом, що попросив оновлення (він ще працює зі старого образу), — прибрати при перезавантаженні.
+            foreach (var busy in UpdateSwap.CleanupOld(UpdateSwap.OldFiles(swapped)))
+                if (!MoveFileEx(busy, null, MoveFileDelayUntilReboot))
+                    Log.Write($"Не вдалося призначити видалення {busy} після перезавантаження (код {Marshal.GetLastWin32Error()}).");
+            FixUninstallEntry(Registry.LocalMachine, m.ParsedVersion);
+            Log.Write($"Оновлення (адміністратор): {Current.ToString(3)} → {m.Version}, файлів {swapped.Count}; нова версія пройшла пробний запуск.");
+            return ElevatedOk;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or AggregateException)
+        {
+            Log.Write("Оновлення (адміністратор): " + ex);
+            return ElevatedFailed;
+        }
+    }
+
+    /// <summary>Пробний запуск щойно покладеного exe: має стартувати й назвати очікувану версію. null — гаразд.</summary>
+    static string? SelfCheck(Version expected)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(ExePath) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+            psi.ArgumentList.Add("--self-check");
+            using var p = Process.Start(psi) ?? throw new InvalidOperationException("Windows не запустив нову версію.");
+            var output = p.StandardOutput.ReadToEndAsync();
+            if (!p.WaitForExit(60_000))
+            {
+                p.Kill();
+                return "нова версія за хвилину не відповіла на пробний запуск";
+            }
+            if (p.ExitCode != 0) return $"нова версія завершилась з кодом {p.ExitCode}";
+            var said = output.GetAwaiter().GetResult().Trim();
+            return Updater.ParseVersion(said) == expected ? null : $"нова версія назвалась «{said}» замість {expected.ToString(3)}";
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            return "нова версія не запускається: " + ex.Message;
+        }
+    }
+
+    const int MoveFileDelayUntilReboot = 4;
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool MoveFileEx(string existing, string? newName, int flags);
 
     static string EventName(string token) => @"Local\Skhovok-updated-" + token;
 
@@ -149,7 +293,7 @@ internal static class UpdateFlow
                 foreach (var d in Directory.EnumerateDirectories(UpdatesDir))
                     if (Updater.ParseVersion(Path.GetFileName(d)) is { } v && !Updater.IsNewer(v, Current))
                         Directory.Delete(d, recursive: true);
-            FixUninstallEntry();
+            FixUninstallEntry(Registry.CurrentUser, Current);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -157,13 +301,16 @@ internal static class UpdateFlow
         }
     }
 
-    /// <summary>Inno Setup записав версію інсталятора; після оновлення без нього вона застаріла б у списку програм.</summary>
-    static void FixUninstallEntry()
+    /// <summary>
+    /// Inno Setup записав версію інсталятора; після оновлення без нього вона застаріла б у списку програм.
+    /// HKCU — встановлення «лише для мене», HKLM — для всіх (пише лише процес з правами адміністратора).
+    /// </summary>
+    static void FixUninstallEntry(RegistryKey root, Version version)
     {
-        using var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F1B2D4E-9C3A-4E7B-8A51-2D0C7E9F4B13}_is1", writable: true);
+        using var k = root.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F1B2D4E-9C3A-4E7B-8A51-2D0C7E9F4B13}_is1", writable: true);
         if (k?.GetValue("InstallLocation") is not string loc) return;
         if (!string.Equals(Path.GetFullPath(loc).TrimEnd('\\'), InstallDir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return;
-        var v = Current.ToString(3);
+        var v = version.ToString(3);
         if (k.GetValue("DisplayVersion") as string == v) return;
         k.SetValue("DisplayVersion", v);
         k.SetValue("DisplayName", "Сховок " + v);

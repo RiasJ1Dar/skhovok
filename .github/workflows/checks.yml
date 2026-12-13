@@ -1,0 +1,35 @@
+# Перевірки ядра і збірка програми на кожен push і pull request.
+# Без секретів: перевірки працюють на локальних тимчасових теках, Google Drive не чіпають.
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Перевірки
+        run: dotnet run --project tests/Skhovok.Checks -c Release
+
+      - name: Збірка програми
+        run: dotnet build src/Skhovok.App -c Release -warnaserror

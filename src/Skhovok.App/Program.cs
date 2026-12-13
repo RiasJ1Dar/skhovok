@@ -8,6 +8,22 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        // Пробний запуск нової версії після підміни в Program Files: без вікна, без сховища — лише «я стартую».
+        if (args.Length == 1 && args[0] == "--self-check")
+        {
+            AttachConsole(-1);
+            Console.WriteLine(AppInfo.Version);
+            return 0;
+        }
+        // MCP-сервер для агентів: stdio, жодного виводу в консоль поза протоколом.
+        if (args.Length == 1 && args[0] == "mcp")
+            return McpCommand.Run();
+        // Підміна файлів у Program Files — процесом з правами адміністратора (UAC), див. UpdateFlow.
+        if (args.Length == 3 && args[0] == "update" && args[1] == "--apply-elevated")
+            return UpdateFlow.ApplyElevated(args[2]);
+        // Інсталятор після встановлення: задача розкладу — на новий шлях програми (стару міг прибрати старий деінсталятор).
+        if (args.Length == 2 && args[0] == "schedule" && args[1] == "--repair")
+            return Scheduler.RepairFromSettings();
         // Запущено старою версією після підміни файлів: підтвердити, що нова версія працює, і далі — як звичайно.
         if (args.Length >= 2 && args[0] == "--after-update")
         {
@@ -132,13 +148,17 @@ static class Program
                 // restore <порожня тека> [--filter частина/шляху] — остання версія; кожен файл звіряється Купиною-512.
                 // Лише в порожню або нову теку: так команда фізично не може перезаписати оригінали.
                 var to = args.Length > 1 && !args[1].StartsWith("--") ? Path.GetFullPath(args[1])
-                    : throw new ArgumentException("Використання: Skhovok.exe restore <порожня тека> [--filter частина/шляху]");
+                    : throw new ArgumentException("Використання: Skhovok.exe restore <порожня тека> [--filter частина/шляху] [--version початок-імені]");
                 if (Directory.Exists(to) && Directory.EnumerateFileSystemEntries(to).Any())
                     throw new InvalidOperationException($"Тека {to} не порожня — відновлюю лише в порожню або нову теку.");
                 var fi = Array.IndexOf(args, "--filter");
                 var filter = fi > 0 && fi + 1 < args.Length ? args[fi + 1] : "";
-                var last = Core.Repo.Snapshot.List(session.Repo).LastOrDefault()
-                           ?? throw new InvalidOperationException("У сховищі ще немає версій.");
+                var vi = Array.IndexOf(args, "--version");
+                var names = Core.Repo.Snapshot.List(session.Repo);
+                var last = vi > 0 && vi + 1 < args.Length
+                    ? names.SingleOrDefault(n => n.StartsWith(args[vi + 1], StringComparison.OrdinalIgnoreCase))
+                      ?? throw new ArgumentException($"Немає (або кілька) версій, що починаються з «{args[vi + 1]}».")
+                    : names.LastOrDefault() ?? throw new InvalidOperationException("У сховищі ще немає версій.");
                 var snap = Core.Repo.Snapshot.Load(session.Repo, last);
                 var r = session.Restore(snap, to, filter, Core.Restore.ExistingFileMode.Skip, p, cts.Token);
                 Say($"Відновлено з версії {snap.TimeUtc.ToLocalTime():dd.MM.yyyy HH:mm} у {to}: файлів {r.Files:N0}, {Format.Bytes(r.Bytes)}, помилок {r.Errors.Count}.");

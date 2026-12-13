@@ -25,6 +25,12 @@
 
   <!-- Клієнт Google «Desktop app», вшитий у exe: вхід однією кнопкою. Файл локальний (*.local.json у .gitignore);
        без нього збірка працює, але попросить файл client_secret….json. -->
+  <!-- Офіційний SDK Model Context Protocol (Apache-2.0): протокол для `Skhovok.exe mcp` (McpServer.cs).
+       Лише Core — без Microsoft.Extensions.Hosting. Вантажиться тільки в режимі mcp. -->
+  <ItemGroup>
+    <PackageReference Include="ModelContextProtocol.Core" Version="2.4.1" />
+  </ItemGroup>
+
   <ItemGroup Condition="Exists('google-client.local.json')">
     <EmbeddedResource Include="google-client.local.json" LogicalName="Skhovok.google-client.json" />
   </ItemGroup>

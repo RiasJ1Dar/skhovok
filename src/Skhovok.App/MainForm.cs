@@ -130,29 +130,27 @@ internal sealed class MainForm : Form
         _timer.Tick += (_, _) => PumpProgress();
         _tabs.SelectedIndexChanged += (_, _) => { if (_tabs.SelectedTab?.Text == "Версії" && _snapList.Items.Count == 0) LoadSnapshots(); };
         FormClosing += OnClosing;
+        Activated += (_, _) => PickUpExternalSettings();
         Shown += (_, _) =>
         {
             LoadLogTail();
             try
             {
                 // У режимі знімків GUI (SKHOVOK_HOME) справжню задачу Windows не чіпаємо.
-                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SKHOVOK_HOME")) && Scheduler.IsOutdated())
-                {
-                    Scheduler.Enable(_s.Settings.Schedule.At);
-                    Log.Write("Задачу розкладу оновлено до нового формату (прострочений бекап доганяється).");
-                }
+                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SKHOVOK_HOME")) && Scheduler.Repair(_s.Settings.Schedule) is { } done)
+                    Log.Write(done);
             }
             catch (InvalidOperationException ex) { Log.Write("Не вдалося оновити задачу розкладу: " + ex.Message); }
             if (_s.Settings.AutoDiscover.Enabled) DiscoverSources(manual: false);
             RefreshOverview();
             _ = Task.Run(UpdateFlow.AfterStart);
-            if (UpdateFlow.AutoCheckAllowed)
+            _updateTimer.Tick += (_, _) => { if (_s.Settings.Updates.AutoCheck) CheckForUpdates(manual: false); };
+            if (UpdateFlow.AutoCheckAllowed && _s.Settings.Updates.AutoCheck)
             {
                 // Не одразу: спершу вікно, автопошук тек і огляд. Далі — раз на 12 годин, поки вікно відкрите.
                 var first = new System.Windows.Forms.Timer { Interval = 5000 };
                 first.Tick += (_, _) => { first.Stop(); first.Dispose(); CheckForUpdates(manual: false); };
                 first.Start();
-                _updateTimer.Tick += (_, _) => CheckForUpdates(manual: false);
                 _updateTimer.Start();
             }
             // Вхід зроблено версією, що ще не запам'ятовувала адресу акаунта, — дізнатись один раз у фоні.
@@ -219,6 +217,20 @@ internal sealed class MainForm : Form
         _updateStatus.Margin = new Padding(0, 12, 0, 4);
         updRow.Controls.AddRange([checkUpd, _updateStatus]);
         col.Controls.Add(updRow);
+        var autoUpd = new CheckBox
+        {
+            Text = "Перевіряти нові версії автоматично (при запуску і раз на 12 годин; ставляться лише кнопкою «Оновити»)",
+            AutoSize = true, Checked = _s.Settings.Updates.AutoCheck, Margin = new Padding(0, 2, 0, 8),
+        };
+        autoUpd.CheckedChanged += (_, _) =>
+        {
+            var s = _s.Settings.Clone();
+            s.Updates.AutoCheck = autoUpd.Checked;
+            _s.UpdateSettings(s);
+            if (autoUpd.Checked && UpdateFlow.AutoCheckAllowed) _updateTimer.Start(); else _updateTimer.Stop();
+            _updateStatus.Text = autoUpd.Checked ? "Автоперевірку оновлень увімкнено." : "Автоперевірку вимкнено — лише кнопкою вище.";
+        };
+        col.Controls.Add(autoUpd);
 
         col.Controls.Add(Ui.Text("Ліцензія", 11f, FontStyle.Bold));
         col.Controls.Add(Ui.Text("Вільна програма під GNU GPL версії 3: її можна використовувати, змінювати й поширювати, " +
@@ -511,6 +523,37 @@ internal sealed class MainForm : Form
         [SourceProfile.Code] = "Код (без збірки)",
         [SourceProfile.Agent] = "Агент (без кешів)",
     };
+
+    /// <summary>
+    /// Вікно знову в фокусі: якщо налаштування змінив інший процес (агент через MCP, бекап з автопошуком) — підхопити,
+    /// щоб наступне «Зберегти» не затерло чужого. Незбережених правок у таблиці не чіпаємо — лише попереджаємо.
+    /// </summary>
+    private void PickUpExternalSettings()
+    {
+        if (_busy) return;
+        var gridClean = GridMatches(_s.Settings.Sources);
+        if (!_s.ReloadSettingsIfChanged()) return;
+        if (gridClean) FillGrid();
+        else _phase.Text = "Список «Що зберігати» змінено ззовні, а у вас є незбережені правки — «Зберегти зміни» запише вашу таблицю.";
+        UpdateAutoTexts();
+        RefreshOverview();
+    }
+
+    private bool GridMatches(List<SourceSetting> list)
+    {
+        var rows = _grid.Rows.Cast<DataGridViewRow>().Where(r => !r.IsNewRow).ToList();
+        if (rows.Count != list.Count) return false;
+        for (int i = 0; i < rows.Count; i++)
+        {
+            var r = rows[i];
+            var s = list[i];
+            if ((r.Cells["on"].Value is true) != s.Enabled || (r.Cells["name"].Value as string ?? "") != s.Name ||
+                (r.Cells["path"].Value as string ?? "") != s.Path || (r.Cells["profile"].Value as string) != ProfileNames[s.Profile] ||
+                (r.Cells["excl"].Value as string ?? "") != string.Join("; ", s.ExtraExcludes))
+                return false;
+        }
+        return true;
+    }
 
     private void FillGrid()
     {
@@ -1467,6 +1510,8 @@ internal sealed class MainForm : Form
                 Interlocked.Exchange(ref p.BytesDone, done);
             }, ct);
             p.Info($"Завантажено {Format.Bytes(offer.Bytes)}; підпис маніфесту і SHA-512 кожного файлу збіглися.");
+            if (!UpdateFlow.CanWriteInstallDir())
+                p.Info("Сховок у Program Files — Windows попросить дозволу адміністратора на заміну файлів.");
             p.Phase = "Перезапускаю нову версію…";
             UpdateFlow.SwapAndRestart(offer, []);
             return $"Сховок оновлено до {v} — нова версія вже запущена.";

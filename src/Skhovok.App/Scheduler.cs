@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Security;
 using System.Text;
+using Skhovok.Core.Settings;
 
 namespace Skhovok.App;
 
@@ -77,8 +78,41 @@ public static class Scheduler
 
     public static bool IsEnabled() => TryRun(out _, "/Query", "/TN", TaskName);
 
-    /// <summary>Задачу створила стара версія (щоденний бекап без <c>--if-due</c> і без запуску при вході) — перестворити.</summary>
-    public static bool IsOutdated() => TryRun(out var xml, "/Query", "/TN", TaskName, "/XML") && !xml.Contains("--if-due", StringComparison.Ordinal);
+    /// <summary>
+    /// Задачу треба перестворити: її зробила стара версія (без <c>--if-due</c>) або вона вказує на інший exe
+    /// (програму перенесено, напр. з AppData у Program Files).
+    /// </summary>
+    public static bool IsOutdated() => TryRun(out var xml, "/Query", "/TN", TaskName, "/XML") &&
+        (!xml.Contains("--if-due", StringComparison.Ordinal) ||
+         Environment.ProcessPath is { } exe && !xml.Contains($"<Command>{SecurityElement.Escape(exe)}</Command>", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Розклад увімкнено в налаштуваннях, а задачі немає чи вона застаріла — створити заново на цей exe.
+    /// Повертає, що зроблено (null — нічого не треба). Інсталятор кличе це після встановлення від імені користувача.
+    /// </summary>
+    public static string? Repair(ScheduleSetting s)
+    {
+        bool exists = IsEnabled();
+        if (exists ? !IsOutdated() : !s.Enabled) return null;
+        Enable(s.At);
+        return exists ? "Задачу розкладу оновлено (новий шлях програми чи формат)." : "Задачу розкладу відновлено за налаштуваннями.";
+    }
+
+    /// <summary><c>Skhovok.exe schedule --repair</c>: 0 — гаразд (зроблено або не треба), 1 — не вдалося (у журналі).</summary>
+    public static int RepairFromSettings()
+    {
+        if (Environment.GetEnvironmentVariable("SKHOVOK_HOME") is { Length: > 0 }) return 0;
+        try
+        {
+            if (LocalState.LoadSettings() is { } s && Repair(s.Schedule) is { } done) Log.Write("Після встановлення: " + done);
+            return 0;
+        }
+        catch (InvalidOperationException ex)
+        {
+            Log.Write("Після встановлення не вдалося відновити задачу розкладу: " + ex.Message);
+            return 1;
+        }
+    }
 
     public static string Describe()
     {

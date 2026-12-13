@@ -172,6 +172,11 @@ public static class UpdateChecks
             File.WriteAllBytes(Path.Combine(stage, "NEW.txt"), [0]);
             Assert.Throws<InvalidDataException>(() => UpdateSwap.Apply(stage, install, files), "змінений завантажений файл");
             Assert.True(File.ReadAllBytes(Path.Combine(install, "Skhovok.exe")).SequenceEqual(exeOld), "після невдалої підміни — старий exe");
+            // Та сама довжина, інший вміст: ловить хеш, порахований з тих самих байтів, що лягли в теку програми.
+            File.WriteAllBytes(Path.Combine(stage, "NEW.txt"), [3, 3, 4]);
+            Assert.Throws<InvalidDataException>(() => UpdateSwap.Apply(stage, install, files), "підмінений вміст тієї ж довжини");
+            Assert.True(File.ReadAllBytes(Path.Combine(install, "Skhovok.exe")).SequenceEqual(exeOld) && !File.Exists(Path.Combine(install, "NEW.txt")),
+                "після невдалої підміни — старий exe, нового файлу немає");
             File.WriteAllBytes(Path.Combine(stage, "NEW.txt"), extra);
 
             swapped = UpdateSwap.Apply(stage, install, files);

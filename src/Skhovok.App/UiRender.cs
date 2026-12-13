@@ -101,7 +101,7 @@ internal static class UiRender
         steps.Enqueue(() =>
         {
             var f = new Core.Update.OtaFile("Skhovok.exe", new string('0', 128), 54_523_914);
-            main.ShowUpdateOffer(new(new(2, "Skhovok", "0.6.1", [f]), [f], new Uri(AppInfo.Source + "/releases/tag/v0.6.1")));
+            main.ShowUpdateOffer(new(new(2, "Skhovok", "0.6.1", [f]), [f], new Uri(AppInfo.Source + "/releases/tag/v0.6.1"), [], ""));
         });
         steps.Enqueue(() => { });
         steps.Enqueue(() => Snap(main, Path.Combine(outDir, "10-огляд-оновлення.png")));

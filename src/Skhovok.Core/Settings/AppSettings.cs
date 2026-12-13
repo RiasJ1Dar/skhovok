@@ -29,6 +29,12 @@ public sealed class SourceSetting
 /// Самі знаходити, що зберігати: теки Claude Code і Codex, сховища Obsidian і теки проєктів, у яких працювали агенти.
 /// Знайдене одразу додається у «Що зберігати» (перед кожним бекапом і під час запуску програми).
 /// </summary>
+public sealed class UpdateSetting
+{
+    /// <summary>Перевіряти нову версію самій (при запуску вікна і раз на 12 годин). Ставиться однаково лише кнопкою.</summary>
+    public bool AutoCheck { get; set; } = true;
+}
+
 public sealed class AutoDiscoverSetting
 {
     public bool Enabled { get; set; } = true;
@@ -160,6 +166,7 @@ public sealed class AppSettings
     /// <summary>Шлях — локальний для цього ПК; у копії налаштувань у сховищі він теж є, але на іншому ПК просто не знайдеться.</summary>
     public MirrorSetting Mirror { get; set; } = new();
     public AutoDiscoverSetting AutoDiscover { get; set; } = new();
+    public UpdateSetting Updates { get; set; } = new();
     /// <summary>0 — за кількістю ядер.</summary>
     public int Threads { get; set; }
 

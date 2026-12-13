@@ -132,6 +132,9 @@ public sealed class LocalState
         File.WriteAllBytes(SettingsPath, s.Serialize());
     }
 
+    /// <summary>Коли settings.json змінено востаннє (його міг переписати інший процес — MCP-сервер, бекап з автопошуком).</summary>
+    public static DateTime SettingsStamp() => File.Exists(SettingsPath) ? File.GetLastWriteTimeUtc(SettingsPath) : DateTime.MinValue;
+
     // ── Майстер-ключ під DPAPI: розшифрувати може лише цей користувач Windows на цьому ПК ──
 
     static string KeyPath(string repoId) => Path.Combine(Dir, repoId, "key.dpapi");
@@ -232,6 +235,23 @@ public sealed class Session : IDisposable
     {
         Settings = s;
         LocalState.SaveSettings(s);
+        _settingsStamp = LocalState.SettingsStamp();
+    }
+
+    private DateTime _settingsStamp = LocalState.SettingsStamp();
+
+    /// <summary>
+    /// Перечитати settings.json, якщо його змінив інший процес (агент через MCP додав теку, поки вікно відкрите).
+    /// true — налаштування змінились. Інакше вікно при наступному збереженні затерло б чуже.
+    /// </summary>
+    public bool ReloadSettingsIfChanged()
+    {
+        var stamp = LocalState.SettingsStamp();
+        if (stamp == _settingsStamp) return false;
+        _settingsStamp = stamp;
+        if (LocalState.LoadSettings() is not { } fresh) return false;
+        Settings = fresh;
+        return true;
     }
 
     /// <summary>
