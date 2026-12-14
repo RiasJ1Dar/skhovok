@@ -175,7 +175,10 @@ public sealed class AppSettings
         [SourceProfile.Documents] = [],
         [SourceProfile.Code] = ["node_modules", "target", "bin", "obj", ".venv", "venv", "__pycache__", ".gradle", ".next", ".pytest_cache", ".mypy_cache", ".vs"],
         // Агент: розмови, пам'ять, скіли й налаштування — так; плагіни, кеші, пісочниці, тимчасове і файли входу — ні.
-        [SourceProfile.Agent] = ["plugins", "cache", ".sandbox-bin", "browser", ".credentials.json", "auth.json", "auth.json.lock", "auth.lock",
+        // «*.lock» — позначки «файл зайнятий» (.sqlite-maintenance.lock, thread-writer-locks/…): агент тримає їх заблокованими,
+        // тож бекап на них падав би щоразу, а відновлений старий замок ще й заважав би агенту. ЛИШЕ тут:
+        // у профілі Code «*.lock» — це Cargo.lock, yarn.lock, poetry.lock, без яких проєкт не збереться.
+        [SourceProfile.Agent] = ["plugins", "cache", ".sandbox-bin", "browser", ".credentials.json", "auth.json", "*.lock",
                                  ".tmp", "tmp", ".sandbox", ".sandbox-secrets", "shell-snapshots", "session-env"],
     };
 

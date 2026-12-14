@@ -29,12 +29,10 @@ internal static class UiRender
         Render(new RecoveryCodeForm(code, Path.Combine(work, "сховище")), Path.Combine(outDir, "1-recovery.png"));
 
         using var session = Session.Start(LocalState.Load(), repo, rememberKey: false);
-        var s = session.Settings.Clone();
         var single = Path.Combine(work, "кошторис.xlsx");
         File.WriteAllBytes(single, new byte[30_000]);
-        s.Sources = [new() { Name = "Документи", Path = data }, new() { Name = "Проєкт", Path = work, Profile = Core.Settings.SourceProfile.Code, ExtraExcludes = ["vendor/winapi*"] },
-                     new() { Name = "кошторис", Path = single }];
-        session.UpdateSettings(s);
+        session.UpdateSettings(s => s.Sources = [new() { Name = "Документи", Path = data }, new() { Name = "Проєкт", Path = work, Profile = Core.Settings.SourceProfile.Code, ExtraExcludes = ["vendor/winapi*"] },
+                     new() { Name = "кошторис", Path = single }]);
         session.Backup(new BackupProgress(), CancellationToken.None);
 
         // Друга версія з масовою зміною: на «Огляді» — картка тривоги, у вікнах порівняння й пошуку — що показати.
@@ -42,10 +40,11 @@ internal static class UiRender
         var mirrorDir = Path.Combine(Path.GetTempPath(), "skhovok-ui-mirror-" + Guid.NewGuid().ToString("N")[..8]);
         File.WriteAllText(Path.Combine(data, "Тека-1", "акт.txt"), "змінено після першого бекапу");
         File.WriteAllBytes(Path.Combine(data, "звіт.pdf"), new byte[200_001]);
-        var s2 = session.Settings.Clone();
-        s2.Guard.MinFiles = 1;
-        s2.Mirror = new() { Enabled = true, Path = mirrorDir };
-        session.UpdateSettings(s2);
+        session.UpdateSettings(s2 =>
+        {
+            s2.Guard.MinFiles = 1;
+            s2.Mirror = new() { Enabled = true, Path = mirrorDir };
+        });
         session.Backup(new BackupProgress(), CancellationToken.None);
         File.WriteAllText(Path.Combine(outDir, "session.txt"),
             $"guard={session.LastGuard?.Suspicious} {session.LastGuard?.Summary}\nalert={session.ActiveGuard?.Summary}\n" +

@@ -54,6 +54,42 @@ public static class SourceEditor
         return src;
     }
 
+    /// <summary>
+    /// Злити відредаговану людиною таблицю «Що зберігати» з тим, що змінилось у файлі, поки таблиця була відкрита
+    /// (агент через MCP, автопошук бекапу за розкладом). <paramref name="baseList"/> — з чого таблицю заповнено,
+    /// <paramref name="edited"/> — таблиця зараз, <paramref name="disk"/> — свіжий список з файлу.
+    /// Правки людини перемагають; додане ззовні, чого в таблиці немає, — додається (з унікальною назвою);
+    /// прибране ззовні — прибирається, якщо людина цього рядка не змінювала.
+    /// </summary>
+    public static (List<SourceSetting> Merged, List<SourceSetting> AddedOutside, List<SourceSetting> RemovedOutside) MergeEdited(
+        IReadOnlyList<SourceSetting> baseList, IReadOnlyList<SourceSetting> edited, IReadOnlyList<SourceSetting> disk)
+    {
+        static bool SamePath(SourceSetting a, SourceSetting b) =>
+            a.Path.Length > 0 && b.Path.Length > 0 && Normalize(a.Path).Equals(Normalize(b.Path), StringComparison.OrdinalIgnoreCase);
+        static bool Same(SourceSetting a, SourceSetting b) =>
+            a.Enabled == b.Enabled && a.Name == b.Name && a.Path == b.Path && a.Profile == b.Profile && a.ExtraExcludes.SequenceEqual(b.ExtraExcludes);
+
+        var merged = edited.Select(Copy).ToList();
+        var removed = baseList.Where(b => !disk.Any(d => SamePath(d, b)) && merged.Any(m => SamePath(m, b) && Same(m, b))).Select(Copy).ToList();
+        merged.RemoveAll(m => removed.Any(r => SamePath(r, m)));
+
+        var added = new List<SourceSetting>();
+        foreach (var d in disk.Where(d => !baseList.Any(b => SamePath(b, d)) && !merged.Any(m => SamePath(m, d))))
+        {
+            var a = Copy(d);
+            var used = merged.Select(x => x.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            for (int k = 2; used.Contains(a.Name); k++) a.Name = $"{d.Name} ({k})";
+            merged.Add(a);
+            added.Add(a);
+        }
+        return (merged, added, removed);
+    }
+
+    static SourceSetting Copy(SourceSetting s) => new()
+    {
+        Enabled = s.Enabled, Name = s.Name, Path = s.Path, Profile = s.Profile, ExtraExcludes = [.. s.ExtraExcludes],
+    };
+
     static string Normalize(string p)
     {
         var full = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(p.Trim()));

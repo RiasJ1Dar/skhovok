@@ -224,9 +224,7 @@ internal sealed class MainForm : Form
         };
         autoUpd.CheckedChanged += (_, _) =>
         {
-            var s = _s.Settings.Clone();
-            s.Updates.AutoCheck = autoUpd.Checked;
-            _s.UpdateSettings(s);
+            _s.UpdateSettings(s => s.Updates.AutoCheck = autoUpd.Checked);
             if (autoUpd.Checked && UpdateFlow.AutoCheckAllowed) _updateTimer.Start(); else _updateTimer.Stop();
             _updateStatus.Text = autoUpd.Checked ? "Автоперевірку оновлень увімкнено." : "Автоперевірку вимкнено — лише кнопкою вище.";
         };
@@ -276,7 +274,13 @@ internal sealed class MainForm : Form
             var files = Directory.Exists(LocalState.LogDir)
                 ? Directory.GetFiles(LocalState.LogDir, "*.log").Order(StringComparer.Ordinal).TakeLast(2).ToList()
                 : [];
-            var lines = files.SelectMany(f => File.ReadAllLines(f)).TakeLast(300).ToList();
+            // Зі спільним доступом: бекап за розкладом чи агент саме можуть дописувати журнал.
+            static IEnumerable<string> ReadShared(string f)
+            {
+                using var r = new StreamReader(new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+                while (r.ReadLine() is { } l) yield return l;
+            }
+            var lines = files.SelectMany(ReadShared).TakeLast(300).ToList();
             AppendLog(lines.Count == 0 ? "Журнал порожній: програма ще нічого не робила." : $"──── Останні записи журналу ({lines.Count}) ────");
             foreach (var l in lines) AppendLog(l);
             AppendLog("──── Далі — що відбувається в цьому вікні ────");
@@ -418,7 +422,7 @@ internal sealed class MainForm : Form
 
         var top = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Padding = new Padding(12, 8, 12, 4) };
         top.Controls.Add(Ui.Text("«Документи» — зберігається все. «Код» — без node_modules, target, bin, obj, .venv та інших проміжних файлів збірки. " +
-                                 "«Агент» — без плагінів, кешів і файлів входу (.credentials.json, auth.json). Винятки: ім'я («*.tmp») або шлях від теки («vendor/winapi*»). " +
+                                 "«Агент» — без плагінів, кешів, замків *.lock і файлів входу (.credentials.json, auth.json). Винятки: ім'я («*.tmp») або шлях від теки («vendor/winapi*»). " +
                                  "Окремі файли — «Додати файли…»: у версіях кожен лежить у теці з назвою з першого стовпця. " +
                                  "Теки й файли можна просто перетягнути сюди з Провідника.", color: Ui.Muted));
         var row = Ui.Row();
@@ -450,18 +454,14 @@ internal sealed class MainForm : Form
         _autoCheck.Margin = new Padding(0, 6, 12, 0);
         _autoCheck.CheckedChanged += (_, _) =>
         {
-            var s = _s.Settings.Clone();
-            s.AutoDiscover.Enabled = _autoCheck.Checked;
-            _s.UpdateSettings(s);
+            _s.UpdateSettings(s => s.AutoDiscover.Enabled = _autoCheck.Checked);
             _phase.Text = _autoCheck.Checked ? "Автопошук увімкнено: нове додаватиметься перед кожним бекапом." : "Автопошук вимкнено.";
         };
         var findNow = Ui.Secondary("Знайти зараз");
         findNow.Click += (_, _) => DiscoverSources(manual: true);
         _forgetIgnored.Click += (_, _) =>
         {
-            var s = _s.Settings.Clone();
-            s.AutoDiscover.Ignored.Clear();
-            _s.UpdateSettings(s);
+            _s.UpdateSettings(s => s.AutoDiscover.Ignored.Clear());
             UpdateAutoTexts();
             DiscoverSources(manual: true);
         };
@@ -534,7 +534,7 @@ internal sealed class MainForm : Form
         var gridClean = GridMatches(_s.Settings.Sources);
         if (!_s.ReloadSettingsIfChanged()) return;
         if (gridClean) FillGrid();
-        else _phase.Text = "Список «Що зберігати» змінено ззовні, а у вас є незбережені правки — «Зберегти зміни» запише вашу таблицю.";
+        else _phase.Text = "Список «Що зберігати» змінено ззовні, а у вас є незбережені правки — «Зберегти зміни» збереже ваші правки і додасть зовнішні.";
         UpdateAutoTexts();
         RefreshOverview();
     }
@@ -555,8 +555,12 @@ internal sealed class MainForm : Form
         return true;
     }
 
+    /// <summary>З чого заповнено таблицю — щоб при збереженні відрізнити правки людини від змін ззовні.</summary>
+    private List<SourceSetting> _gridBase = [];
+
     private void FillGrid()
     {
+        _gridBase = _s.Settings.Clone().Sources;
         _grid.Rows.Clear();
         foreach (var src in _s.Settings.Sources)
             AddRow(src.Enabled, src.Name, src.Path, src.Profile, string.Join("; ", src.ExtraExcludes));
@@ -727,17 +731,24 @@ internal sealed class MainForm : Form
         }
         var dup = list.GroupBy(s => s.Name, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1);
         if (dup is not null) { Ui.Error(this, $"Назва «{dup.Key}» повторюється — у версіях теки змішались би."); return false; }
-        var s = _s.Settings.Clone();
-        s.Sources = list;
-        // Прибрані рядки — у «не додавати самим», якщо їх справді немає в новому списку (могли додати знову).
-        foreach (var path in _pendingIgnored)
-            if (!list.Any(x => x.Path.Equals(path, StringComparison.OrdinalIgnoreCase)) &&
-                !s.AutoDiscover.Ignored.Contains(path, StringComparer.OrdinalIgnoreCase))
-                s.AutoDiscover.Ignored.Add(path);
+        // Злиття з файлом під замком: тека, яку тим часом додав агент чи автопошук, не пропадає.
+        var ignored = _pendingIgnored.ToList();
+        var (merged, addedOutside, _) = _s.UpdateSettings(s =>
+        {
+            var m = SourceEditor.MergeEdited(_gridBase, list, s.Sources);
+            s.Sources = m.Merged;
+            // Прибрані рядки — у «не додавати самим», якщо їх справді немає в новому списку (могли додати знову).
+            foreach (var path in ignored)
+                if (!m.Merged.Any(x => x.Path.Equals(path, StringComparison.OrdinalIgnoreCase)) &&
+                    !s.AutoDiscover.Ignored.Contains(path, StringComparer.OrdinalIgnoreCase))
+                    s.AutoDiscover.Ignored.Add(path);
+            return m;
+        });
         _pendingIgnored.Clear();
-        _s.UpdateSettings(s);
+        FillGrid();
         UpdateAutoTexts();
-        _phase.Text = $"Збережено: увімкнено джерел — {list.Count(x => x.Enabled)}.";
+        _phase.Text = $"Збережено: увімкнено джерел — {merged.Count(x => x.Enabled)}." +
+                      (addedOutside.Count > 0 ? $" Збережено й додане тим часом ззовні: {string.Join(", ", addedOutside.Select(a => "«" + a.Name + "»"))}." : "");
         RefreshOverview();
         return true;
     }
@@ -1022,23 +1033,26 @@ internal sealed class MainForm : Form
     /// </summary>
     private void SaveMaintenanceSettings(bool withSchedule = false)
     {
-        var s = _s.Settings.Clone();
-        s.Retention = new RetentionPolicy { KeepLast = (int)_keepLast.Value, KeepDaily = (int)_keepDaily.Value, KeepWeekly = (int)_keepWeekly.Value, KeepMonthly = (int)_keepMonthly.Value };
-        s.Threads = (int)_threads.Value;
-        var old = _s.Settings.Schedule;
-        s.Schedule = new ScheduleSetting
+        var retention = new RetentionPolicy { KeepLast = (int)_keepLast.Value, KeepDaily = (int)_keepDaily.Value, KeepWeekly = (int)_keepWeekly.Value, KeepMonthly = (int)_keepMonthly.Value };
+        var mirror = new MirrorSetting { Enabled = _mirrorOn.Checked && _mirrorPath.Text.Length > 0, Path = _mirrorPath.Text };
+        _s.UpdateSettings(s =>
         {
-            Enabled = withSchedule ? _schedOn.Checked : old.Enabled,
-            Time = withSchedule ? _schedAt.Value.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture) : old.Time,
-            Day = withSchedule ? ScheduleDays[Math.Max(0, _schedDay.SelectedIndex)].Day : old.Day,
-            VerifyHashes = _verifyHashes.Checked,
-            FullCheckDays = (int)_fullEvery.Value,
-            RepackDays = (int)_repackEvery.Value,
-            Notify = _notify.Checked,
-        };
-        s.Guard = new GuardSetting { Enabled = _guardOn.Checked, ThresholdPercent = (int)_guardPct.Value, MinFiles = _s.Settings.Guard.MinFiles };
-        s.Mirror = new MirrorSetting { Enabled = _mirrorOn.Checked && _mirrorPath.Text.Length > 0, Path = _mirrorPath.Text };
-        _s.UpdateSettings(s);
+            s.Retention = retention;
+            s.Threads = (int)_threads.Value;
+            var old = s.Schedule;
+            s.Schedule = new ScheduleSetting
+            {
+                Enabled = withSchedule ? _schedOn.Checked : old.Enabled,
+                Time = withSchedule ? _schedAt.Value.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture) : old.Time,
+                Day = withSchedule ? ScheduleDays[Math.Max(0, _schedDay.SelectedIndex)].Day : old.Day,
+                VerifyHashes = _verifyHashes.Checked,
+                FullCheckDays = (int)_fullEvery.Value,
+                RepackDays = (int)_repackEvery.Value,
+                Notify = _notify.Checked,
+            };
+            s.Guard = new GuardSetting { Enabled = _guardOn.Checked, ThresholdPercent = (int)_guardPct.Value, MinFiles = s.Guard.MinFiles };
+            s.Mirror = mirror;
+        });
         if (!_busy) _phase.Text = "Налаштування збережено.";
     }
 

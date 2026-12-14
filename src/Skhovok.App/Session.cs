@@ -121,15 +121,59 @@ public sealed class LocalState
 
     public static AppSettings? LoadSettings()
     {
-        if (!File.Exists(SettingsPath)) return null;
-        try { return AppSettings.Parse(File.ReadAllBytes(SettingsPath)); }
-        catch (JsonException ex) { Log.Write("settings.json пошкоджено: " + ex.Message); return null; }
+        for (int attempt = 1; ; attempt++)
+        {
+            try { return File.Exists(SettingsPath) ? AppSettings.Parse(File.ReadAllBytes(SettingsPath)) : null; }
+            catch (JsonException ex) { Log.Write("settings.json пошкоджено: " + ex.Message); return null; }
+            catch (IOException) when (attempt < 10) { Thread.Sleep(50); } // інший процес саме підміняє файл
+        }
     }
 
-    public static void SaveSettings(AppSettings s)
+    // settings.json пишуть кілька процесів: вікно, бекап за розкладом (автопошук тек), MCP-сервер агента.
+    // Тому кожен запис — під міжпроцесним замком, на СВІЖО прочитаній версії, і атомарно (тимчасовий файл + підміна):
+    // інакше пізніший запис затирав би чужу зміну, а читач посеред запису бачив би обірваний JSON.
+    static readonly string SettingsMutexName = @"Local\Skhovok-settings-" +
+        Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(Dir).ToUpperInvariant())))[..16];
+
+    /// <summary>
+    /// Змінити налаштування, не затираючи чужого: під замком прочитати свіжу версію з диска, застосувати
+    /// <paramref name="edit"/> і атомарно записати. Виняток з <paramref name="edit"/> — нічого не записується.
+    /// <paramref name="whenMissing"/> — з чого почати, якщо файлу немає (або він пошкоджений); null — помилка.
+    /// Повертає результат зміни і позначку часу запису (щоб власник вікна не прийняв свій запис за чужий).
+    /// </summary>
+    public static (T Result, AppSettings Settings, DateTime Stamp) EditSettings<T>(Func<AppSettings, T> edit, Func<AppSettings>? whenMissing = null)
+    {
+        using var m = new Mutex(false, SettingsMutexName);
+        bool own;
+        try { own = m.WaitOne(TimeSpan.FromSeconds(30)); }
+        catch (AbandonedMutexException) { own = true; }
+        if (!own) throw new IOException("settings.json понад 30 с зайнятий іншим процесом Сховку.");
+        try
+        {
+            var s = LoadSettings() ?? whenMissing?.Invoke()
+                ?? throw new InvalidOperationException("Налаштувань ще немає — людині треба один раз відкрити Сховок.");
+            var result = edit(s);
+            WriteSettingsAtomic(s);
+            return (result, s, SettingsStamp());
+        }
+        finally { m.ReleaseMutex(); }
+    }
+
+    static void WriteSettingsAtomic(AppSettings s)
     {
         Directory.CreateDirectory(Dir);
-        File.WriteAllBytes(SettingsPath, s.Serialize());
+        var tmp = SettingsPath + ".tmp-" + Environment.ProcessId;
+        using (var f = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            f.Write(s.Serialize());
+            f.Flush(flushToDisk: true);
+        }
+        for (int attempt = 1; ; attempt++)
+        {
+            try { File.Move(tmp, SettingsPath, overwrite: true); return; }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < 40) { Thread.Sleep(50); } // хтось саме читає
+            catch { File.Delete(tmp); throw; }
+        }
     }
 
     /// <summary>Коли settings.json змінено востаннє (його міг переписати інший процес — MCP-сервер, бекап з автопошуком).</summary>
@@ -178,12 +222,34 @@ public static class Log
 {
     static readonly object Lock = new();
     public static string CurrentFile => Path.Combine(LocalState.LogDir, $"{DateTime.Now:yyyy-MM}.log");
+    /// <summary>
+    /// Дописати рядок. Журнал пишуть одночасно кілька процесів (вікно, бекап за розкладом, MCP-сервер агента), тому
+    /// файл відкривається на дописування зі спільним доступом — рядок іде одним записом у кінець. File.AppendAllText
+    /// відкривав файл без спільного доступу, і другий процес ПАДАВ з винятком посеред роботи.
+    /// Журнал не має валити операцію: якщо файл зайнятий чужою програмою і після повторів, — повідомлення в stderr.
+    /// </summary>
     public static void Write(string message)
     {
+        var bytes = System.Text.Encoding.UTF8.GetBytes($"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  {message}{Environment.NewLine}");
         lock (Lock)
         {
-            Directory.CreateDirectory(LocalState.LogDir);
-            File.AppendAllText(CurrentFile, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  {message}{Environment.NewLine}");
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    Directory.CreateDirectory(LocalState.LogDir);
+                    using var f = new FileStream(CurrentFile, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                    f.Write(bytes);
+                    return;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (attempt < 20) { Thread.Sleep(50); continue; }
+                    try { Console.Error.WriteLine($"Сховок: не вдалося записати в журнал {CurrentFile}: {ex.Message}. Рядок: {message}"); }
+                    catch (IOException) { } // stderr закрито — подітися рядку нікуди, але операцію це не зупиняє
+                    return;
+                }
+            }
         }
     }
 }
@@ -213,9 +279,10 @@ public sealed class Session : IDisposable
         if (rememberKey) LocalState.StoreKey(repo.Config.RepoId, repo.ExportMasterKey());
         else LocalState.ForgetKey(repo.Config.RepoId);
         local.Save();
-        var settings = LocalState.LoadSettings() ?? LoadSettingsFromRepo(repo) ?? AppSettings.CreateDefault(Path.Combine(LocalState.Dir, "default-sources.json"));
-        LocalState.SaveSettings(settings);
-        return new Session(local, settings, repo);
+        // Файлу немає (або пошкоджений) — список тек із зашифрованої копії в сховищі, інакше початковий.
+        var (_, settings, stamp) = LocalState.EditSettings(_ => true,
+            () => LoadSettingsFromRepo(repo) ?? AppSettings.CreateDefault(Path.Combine(LocalState.Dir, "default-sources.json")));
+        return new Session(local, settings, repo) { _settingsStamp = stamp };
     }
 
     /// <summary>Автоматичне відкриття збереженим ключем. null — якщо ключа немає (треба пароль).</summary>
@@ -231,14 +298,22 @@ public sealed class Session : IDisposable
         finally { CryptographicOperations.ZeroMemory(key); }
     }
 
-    public void UpdateSettings(AppSettings s)
+    /// <summary>
+    /// Внести зміну в налаштування: вона застосовується до СВІЖОЇ версії з диска під міжпроцесним замком
+    /// (див. <see cref="LocalState.EditSettings"/>), тож чуже — теку, додану агентом, автопошук бекапу — не затирає.
+    /// Після цього <see cref="Settings"/> — те, що записано.
+    /// </summary>
+    public T UpdateSettings<T>(Func<AppSettings, T> change)
     {
-        Settings = s;
-        LocalState.SaveSettings(s);
-        _settingsStamp = LocalState.SettingsStamp();
+        var (result, saved, stamp) = LocalState.EditSettings(change, () => Settings.Clone());
+        Settings = saved;
+        _settingsStamp = stamp;
+        return result;
     }
 
-    private DateTime _settingsStamp = LocalState.SettingsStamp();
+    public void UpdateSettings(Action<AppSettings> change) => UpdateSettings<bool>(s => { change(s); return true; });
+
+    private DateTime _settingsStamp;
 
     /// <summary>
     /// Перечитати settings.json, якщо його змінив інший процес (агент через MCP додав теку, поки вікно відкрите).
@@ -262,17 +337,24 @@ public sealed class Session : IDisposable
     {
         // Ізольований режим перевірок (SKHOVOK_HOME): справжні теки людини в тестове сховище не тягнемо.
         if (Environment.GetEnvironmentVariable("SKHOVOK_HOME") is { Length: > 0 }) return [];
-        var s = Settings.Clone();
-        bool wasOn = s.AutoDiscover.Enabled;
-        if (evenIfOff) s.AutoDiscover.Enabled = true;   // «Знайти зараз» — людина попросила явно
-        AgentDiscovery.Unreadable.Clear();
-        var added = AgentDiscovery.AutoAdd(s,
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
-        s.AutoDiscover.Enabled = wasOn;
+        List<SourceSetting> Discover(AppSettings s)
+        {
+            bool wasOn = s.AutoDiscover.Enabled;
+            if (evenIfOff) s.AutoDiscover.Enabled = true;   // «Знайти зараз» — людина попросила явно
+            AgentDiscovery.Unreadable.Clear();
+            var found = AgentDiscovery.AutoAdd(s,
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
+            s.AutoDiscover.Enabled = wasOn;
+            return found;
+        }
+        // Спершу — на копії, без замка: у звичайному бекапі нового немає і файл не переписується.
+        var added = Discover(Settings.Clone());
         foreach (var u in AgentDiscovery.Unreadable) Log.Write("Автопошук: не вдалося прочитати " + u);
         if (added.Count == 0) return added;
-        UpdateSettings(s);
+        // Є нове — додаємо вже на свіжій версії під замком (там могло з'явитися щось від агента чи вікна).
+        added = UpdateSettings(Discover);
+        if (added.Count == 0) return added;
         Log.Write("Додано автоматично у «Що зберігати»: " + string.Join("; ", added.Select(a => $"{a.Name} = {a.Path}")));
         return added;
     }

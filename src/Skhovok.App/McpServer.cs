@@ -408,7 +408,6 @@ internal static class McpTools
 
     static string AddSourceText(string path, string? name, string? profile)
     {
-        var settings = LoadSettings();
         var prof = profile?.ToLowerInvariant() switch
         {
             null or "documents" => SourceProfile.Documents,
@@ -416,17 +415,16 @@ internal static class McpTools
             "agent" => SourceProfile.Agent,
             _ => throw new ArgumentException($"Невідомий профіль «{profile}»: documents, code або agent."),
         };
-        var src = SourceEditor.Add(settings, path, name, prof, Forbidden());
-        LocalState.SaveSettings(settings);
+        var forbidden = Forbidden().ToList();
+        // Під замком на свіжій версії: вікно чи бекап з автопошуком могли щойно записати своє.
+        var src = LocalState.EditSettings(s => SourceEditor.Add(s, path, name, prof, forbidden)).Result;
         Log.Write($"Агент (MCP) додав у «Що зберігати»: «{src.Name}» = {src.Path} ({src.Profile}).");
         return $"Додано: «{src.Name}» = {src.Path}, профіль {src.Profile.ToString().ToLowerInvariant()}. Потрапить у наступний бекап.";
     }
 
     static string RemoveSourceText(string source)
     {
-        var settings = LoadSettings();
-        var src = SourceEditor.Remove(settings, source);
-        LocalState.SaveSettings(settings);
+        var src = LocalState.EditSettings(s => SourceEditor.Remove(s, source)).Result;
         Log.Write($"Агент (MCP) прибрав зі «Що зберігати»: «{src.Name}» = {src.Path}.");
         return $"Прибрано зі списку: «{src.Name}» = {src.Path}. Файли на диску і вже зроблені версії не чіпались.";
     }

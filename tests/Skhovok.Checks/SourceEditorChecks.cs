@@ -10,6 +10,35 @@ public static class SourceEditorChecks
         yield return ("MCP-джерела: тека і файл додаються, назва унікальна, повтор шляху — відмова", AddRules);
         yield return ("MCP-джерела: тека з ключем і сховище (і все довкола них) не додаються; відносний і неіснуючий шлях — відмова", Forbidden);
         yield return ("MCP-джерела: прибрати за назвою чи шляхом, автопошук не поверне; додати знову — знято з ігнору", RemoveRules);
+        yield return ("Таблиця «Що зберігати»: правки людини і зміни ззовні (агент, автопошук) зливаються, не затираються", MergeRules);
+    }
+
+    static SourceSetting Src(string name, string path, bool on = true) => new() { Name = name, Path = path, Enabled = on };
+
+    static void MergeRules()
+    {
+        // Таблицю заповнено з A, B, C. Людина: вимкнула A, перейменувала B, додала D.
+        // Тим часом ззовні: агент додав E (з назвою, що збігається з D), автопошук прибрав C, хтось прибрав B.
+        var baseList = new[] { Src("A", @"C:\a"), Src("B", @"C:\b"), Src("C", @"C:\c") };
+        var edited = new[] { Src("A", @"C:\a", on: false), Src("Б", @"C:\b"), Src("C", @"C:\c"), Src("D", @"C:\d") };
+        var disk = new[] { Src("A", @"C:\a"), Src("D", @"C:\e\"), Src("E2", @"c:\E2") };
+        var (merged, added, removed) = SourceEditor.MergeEdited(baseList, edited, disk);
+        string Show(IEnumerable<SourceSetting> l) => string.Join(", ", l.Select(x => $"{x.Name}={x.Path}{(x.Enabled ? "" : "(off)")}"));
+
+        Assert.Equal(@"A=C:\a(off), Б=C:\b, D=C:\d, D (2)=C:\e\, E2=c:\E2", Show(merged),
+            "людина перемагає (A вимкнено, Б перейменовано — лишається), C прибрано ззовні, E і E2 додано, назва D не дублюється");
+        Assert.Equal(@"D (2)=C:\e\, E2=c:\E2", Show(added), "додане ззовні");
+        Assert.Equal(@"C=C:\c", Show(removed), "прибране ззовні — лише нечіпане людиною");
+
+        // Нічого не змінилось ззовні — таблиця як є.
+        var (same, a2, r2) = SourceEditor.MergeEdited(baseList, edited, baseList);
+        Assert.Equal(Show(edited), Show(same), "без зовнішніх змін — таблиця людини без змін");
+        Assert.True(a2.Count == 0 && r2.Count == 0, "без зовнішніх змін нічого не додано й не прибрано");
+
+        // Людина сама додала шлях, який тим часом додав і агент, — один рядок, назва людини.
+        var (dup, a3, _) = SourceEditor.MergeEdited([], [Src("Мій", @"C:\x")], [Src("x", @"C:\X\")]);
+        Assert.Equal(@"Мій=C:\x", Show(dup), "той самий шлях двічі не додається");
+        Assert.True(a3.Count == 0, "і не рахується доданим ззовні");
     }
 
     static string Temp()

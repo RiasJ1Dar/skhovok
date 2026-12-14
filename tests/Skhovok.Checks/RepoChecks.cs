@@ -204,6 +204,17 @@ public static class RepoChecks
         Assert.True(!paths.Any(p => p.Contains("node_modules")), "node_modules виключено на будь-якій глибині");
         Assert.True(!paths.Any(p => p.Contains("winapi")), "шаблон зі шляхом");
         Assert.True(!paths.Any(p => p.EndsWith(".tmp")), "шаблон імені");
+
+        // «*.lock»: в агента — замки (пропускаються), у коді — Cargo.lock / yarn.lock (зберігаються обов'язково).
+        var agent = Exclusions.For(new SourceSetting { Profile = SourceProfile.Agent });
+        var code = Exclusions.For(new SourceSetting { Profile = SourceProfile.Code });
+        foreach (var (rel, name) in new[] { (".sqlite-maintenance.lock", ".sqlite-maintenance.lock"),
+                                            ("thread-writer-locks/01a1.lock", "01a1.lock"), ("auth.json.lock", "auth.json.lock") })
+            Assert.True(agent.IsExcluded(rel, name), $"агент: «{rel}» пропускається");
+        Assert.True(!agent.IsExcluded("sessions/2026/rollout.jsonl", "rollout.jsonl"), "агент: розмови лишаються");
+        Assert.True(!agent.IsExcluded("memories/locks.md", "locks.md"), "агент: «locks.md» — не замок, лишається");
+        foreach (var name in new[] { "Cargo.lock", "yarn.lock", "poetry.lock", "composer.lock", "flake.lock" })
+            Assert.True(!code.IsExcluded(name, name), $"код: «{name}» зберігається");
     }
 
     static void MissingSourceReported()
