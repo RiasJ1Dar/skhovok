@@ -113,8 +113,23 @@ Skhovok.exe update --verify <тека> [версія]   перевірити к�
 ```
 
 Реліз: `installer/build.ps1` збирає інсталятор і канал `dist/ota-<версія>/` (потрібні
-`ota-sign` у PATH і ключ `%USERPROFILE%\.skhovok-release\skhovok.secret`), перевіряє канал
+ключ `%USERPROFILE%\.skhovok-release\skhovok.secret` і `ota-sign`), перевіряє канал
 самим exe і друкує команду `gh release create` — у реліз ідуть інсталятор і весь канал.
+
+Формат каналу залежить від версії. До 0.7.0 — формат 2: його розуміють усі встановлені
+програми, ним підписано й перехідний реліз 0.6.2, що вчить клієнт формату 3. Для нього потрібна
+стара `ota-sign` 0.1 окремо від PATH — `D:\Tools\ota-sign-0.1\bin\ota-sign.exe` або шлях у
+`OTA_SIGN_LEGACY`:
+
+```
+cargo install --git https://github.com/RiasJ1Dar/ota-sign --rev dd6ff3b3 --locked --root D:\Tools\ota-sign-0.1
+```
+
+З 0.7.0 — формат 3 (`cargo install ota-sign --features cli`, 0.2+) з лічильником випусків, який
+`build.ps1` рахує з версії (0.7.0 → 7000), і необов'язковим строком дії: прострочений маніфест
+програма не приймає. Версію, підписану не тим форматом, програма відкидає — це ловить
+`update --verify` ще під час збірки. Хто до виходу 0.7.0 не встиг оновитися до 0.6.2, той
+перевстановлює Сховок з інсталятора: старі версії формату 3 не розуміють.
 
 Початковий список тек для нового сховища — у локальному
 `%LOCALAPPDATA%\Skhovok\default-sources.json` (JSON-масив `{Name, Path, Profile, ExtraExcludes}`),

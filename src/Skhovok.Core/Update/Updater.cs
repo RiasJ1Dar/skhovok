@@ -9,8 +9,11 @@ namespace Skhovok.Core.Update;
 /// <summary>Файл у маніфесті оновлення: відносний шлях через «/», SHA-512 відкритого вмісту, розмір.</summary>
 public sealed record OtaFile(string Path, string Sha512, long Size);
 
-/// <summary>Маніфест формату ota-sign 2 (https://github.com/RiasJ1Dar/ota-sign, docs/format.md).</summary>
-public sealed record OtaManifest(int Format, string App, string Version, IReadOnlyList<OtaFile> Files)
+/// <summary>
+/// Маніфест ota-sign (https://github.com/RiasJ1Dar/ota-sign, docs/format.md). Формат 2 — без лічильника й строку,
+/// формат 3 — з <see cref="Sequence"/> (≥ 1) і необов'язковим <see cref="ExpiresAt"/> (секунди Unix).
+/// </summary>
+public sealed record OtaManifest(int Format, string App, string Version, IReadOnlyList<OtaFile> Files, ulong Sequence = 0, long? ExpiresAt = null)
 {
     public Version ParsedVersion => Updater.ParseVersion(Version)
         ?? throw new InvalidDataException($"Незрозуміла версія в маніфесті: «{Version}».");
@@ -57,15 +60,27 @@ public sealed class UpdateChannel(Uri manifest, Uri signature, Func<Version, str
 }
 
 /// <summary>
-/// Оновлення за форматом ota-sign 2: Ed25519-підпис сирих байтів manifest.json, кожен файл — блоб за SHA-512.
+/// Оновлення за форматом ota-sign: Ed25519-підпис сирих байтів manifest.json, кожен файл — блоб за SHA-512.
 ///
 /// Чому підпис, а не лише HTTPS: HTTPS береже дорогу від GitHub до ПК, але не від того, хто заволодів релізом.
 /// Закритий ключ лежить лише на ПК розробника, відкритий вшито сюди. Версія — всередині підписаного маніфесту,
 /// тож старий підписаний реліз не вийде видати за новий (відкат на версію з відомою вадою).
+///
+/// Формат залежить від версії в маніфесті: до <see cref="Format3From"/> — лише 2 (так підписано все, що вже
+/// встановлено, і перехідний реліз, який вчить клієнт формату 3), з неї — лише 3. Чіткий поділ, а не «будь-який»:
+/// реліз, підписаний не тим форматом, зловить `update --verify` у build.ps1, а не люди, у яких оновлення не прийшло.
+/// Лічильник формату 3 Сховку для захисту від відкату не потрібен — це робить версія, вшита в сам exe, якої
+/// не підробити станом на диску; з формату 3 тут важливий строк дії: прострочений маніфест не приймається.
 /// </summary>
 public sealed class Updater : IDisposable
 {
     public const string AppId = "Skhovok";
+
+    /// <summary>Перша версія, що підписується форматом 3. Той самий поріг — у installer\build.ps1.</summary>
+    public static readonly Version Format3From = new(0, 7, 0);
+
+    /// <summary>Лічильник формату 3 для версії: 0.7.0 → 7000, 1.2.3 → 1002003. Так його рахує build.ps1.</summary>
+    public static ulong SequenceFor(Version v) => (ulong)v.Major * 1_000_000 + (ulong)v.Minor * 1_000 + (ulong)Math.Max(0, v.Build);
 
     /// <summary>Відкритий ключ Ed25519 каналу оновлень (32 байти, hex) — той, що в release.public від `ota-sign keygen`.</summary>
     public const string ReleaseKey = "45facd3be2801a05a747da35d83710b8db2f891edd331958f4e4d80b99c9fc25";
@@ -116,8 +131,11 @@ public sealed class Updater : IDisposable
         return v.VerifySignature(sig);
     }
 
-    /// <summary>Розібрати і перевірити маніфест: формат 2, наша програма, безпечні шляхи, SHA-512 у hex.</summary>
-    public static OtaManifest ParseManifest(byte[] body)
+    /// <summary>
+    /// Розібрати і перевірити маніфест: наша програма, формат за версією (див. <see cref="Format3From"/>), лічильник
+    /// і строк формату 3, безпечні шляхи, SHA-512 у hex. <paramref name="now"/> — для перевірок; типово — зараз.
+    /// </summary>
+    public static OtaManifest ParseManifest(byte[] body, DateTimeOffset? now = null)
     {
         OtaManifest m;
         try
@@ -128,16 +146,32 @@ public sealed class Updater : IDisposable
             foreach (var f in r.GetProperty("files").EnumerateArray())
                 files.Add(new OtaFile(f.GetProperty("path").GetString() ?? "", (f.GetProperty("sha512").GetString() ?? "").ToLowerInvariant(),
                     f.GetProperty("size").GetInt64()));
-            m = new OtaManifest(r.GetProperty("format").GetInt32(), r.GetProperty("app").GetString() ?? "",
-                r.GetProperty("version").GetString() ?? "", files);
+            var format = r.GetProperty("format").GetInt32();
+            ulong sequence = 0;
+            long? expires = null;
+            if (format == 3)
+            {
+                sequence = r.GetProperty("sequence").GetUInt64();
+                if (r.TryGetProperty("expires_at", out var e) && e.ValueKind != JsonValueKind.Null) expires = e.GetInt64();
+            }
+            m = new OtaManifest(format, r.GetProperty("app").GetString() ?? "", r.GetProperty("version").GetString() ?? "", files, sequence, expires);
         }
         catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
         {
             throw new InvalidDataException("Маніфест оновлення пошкоджений: " + ex.Message, ex);
         }
-        if (m.Format != 2) throw new InvalidDataException($"Непідтримуваний формат маніфесту: {m.Format}.");
+        if (m.Format is not (2 or 3)) throw new InvalidDataException($"Непідтримуваний формат маніфесту: {m.Format}.");
         if (m.App != AppId) throw new InvalidDataException($"Маніфест для іншої програми: «{m.App}».");
-        _ = m.ParsedVersion;
+        var version = m.ParsedVersion;
+        var want = version >= Format3From ? 3 : 2;
+        if (m.Format != want)
+            throw new InvalidDataException($"Версію {m.Version} має бути підписано форматом {want}, а маніфест — формату {m.Format}.");
+        if (m.Format == 3)
+        {
+            if (m.Sequence == 0) throw new InvalidDataException("У маніфесті формату 3 лічильник випусків 0.");
+            if (m.ExpiresAt is { } exp && (now ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds() >= exp)
+                throw new InvalidDataException($"Маніфест оновлення прострочено {DateTimeOffset.FromUnixTimeSeconds(exp):yyyy-MM-dd HH:mm} UTC — оновлення не ставлю.");
+        }
         if (m.Files.Count == 0) throw new InvalidDataException("У маніфесті немає файлів.");
         foreach (var f in m.Files)
         {

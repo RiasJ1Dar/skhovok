@@ -53,9 +53,27 @@ if (Test-Path $ecls) {
 if ($NoOta) {
     Write-Warning 'Канал оновлень НЕ зібрано (-NoOta): такий реліз встановлені програми не побачать.'
 } else {
-    Write-Host '== OTA (ota-sign)'
-    $otaSign = (Get-Command ota-sign -ErrorAction SilentlyContinue).Source
-    if (-not $otaSign) { throw 'Немає ota-sign: cargo install --git https://github.com/RiasJ1Dar/ota-sign --locked' }
+    # Формат залежить від версії — той самий поріг, що Updater.Format3From. До 0.7.0 — формат 2: його розуміють
+    # усі встановлені програми, і ним підписано перехідний реліз, що вчить клієнт формату 3. З 0.7.0 — формат 3
+    # (ota-sign 0.2+) з лічильником, порахованим з версії так само, як Updater.SequenceFor. Розбіжність ловить
+    # `update --verify` нижче: клієнт відкидає версію, підписану не тим форматом.
+    $v = [version]$version
+    $format3 = $v -ge [version]'0.7.0'
+    $sequence = [uint64]$v.Major * 1000000 + [uint64]$v.Minor * 1000 + [uint64][Math]::Max(0, $v.Build)
+    if ($format3) {
+        Write-Host "== OTA (ota-sign, формат 3, лічильник $sequence)"
+        $otaSign = (Get-Command ota-sign -ErrorAction SilentlyContinue).Source
+        if (-not $otaSign) { throw 'Немає ota-sign: cargo install ota-sign --features cli' }
+        if (-not ((& $otaSign publish --help) -match '--sequence')) { throw "$otaSign — стара ota-sign (без --sequence). Потрібна 0.2+: cargo install ota-sign --features cli --force" }
+        $otaArgs = @('--sequence', $sequence)
+    } else {
+        Write-Host '== OTA (ota-sign 0.1, формат 2)'
+        # Стара ota-sign лежить окремо, щоб не плутатися з новою в PATH. Змінна OTA_SIGN_LEGACY — повний шлях до неї.
+        $otaSign = @($env:OTA_SIGN_LEGACY, 'D:\Tools\ota-sign-0.1\bin\ota-sign.exe') | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+        if (-not $otaSign) { throw 'Немає ota-sign 0.1 для формату 2: cargo install --git https://github.com/RiasJ1Dar/ota-sign --rev dd6ff3b3 --locked --root D:\Tools\ota-sign-0.1 (або шлях у OTA_SIGN_LEGACY)' }
+        if ((& $otaSign publish --help) -match '--sequence') { throw "$otaSign підписує формат 3, а версія $version мусить бути у форматі 2 — інакше встановлені програми її не приймуть" }
+        $otaArgs = @()
+    }
     $secret = if ($env:SKHOVOK_OTA_SECRET) { $env:SKHOVOK_OTA_SECRET } else { Join-Path $HOME '.skhovok-release\skhovok.secret' }
     if (-not (Test-Path $secret)) { throw "Немає ключа підпису оновлень $secret (ota-sign keygen). Без нього реліз не оновить жодну встановлену програму." }
     $work = Join-Path $root "dist\ota-work-$version"
@@ -65,7 +83,7 @@ if ($NoOta) {
     Copy-Item (Join-Path $root 'publish\Skhovok.exe') $files
     Copy-Item (Join-Path $root 'LICENSE') (Join-Path $files 'LICENSE.txt')
     Copy-Item (Join-Path $root 'THIRD-PARTY-NOTICES.md') (Join-Path $files 'THIRD-PARTY-NOTICES.txt')
-    & $otaSign publish --source $files --out (Join-Path $work 'channel') --app Skhovok --version $version --secret $secret
+    & $otaSign publish --source $files --out (Join-Path $work 'channel') --app Skhovok --version $version --secret $secret @otaArgs
     if ($LASTEXITCODE -ne 0) { throw "ota-sign publish завершився з кодом $LASTEXITCODE" }
     New-Item -ItemType Directory -Force $flat | Out-Null
     Copy-Item (Join-Path $work 'channel\manifest.json'), (Join-Path $work 'channel\manifest.sig') $flat
