@@ -54,7 +54,7 @@ internal static class Notifier
         }
         else if (s.ActiveGuard is { } a)
             ShowLimited(s.Local, "guard-reminder", TimeSpan.FromDays(3), "Сховок: підозру не перевірено",
-                $"Чистку старих версій призупинено з {a.TimeUtc.ToLocalTime():dd.MM}: {a.Summary}. Відкрийте Сховок → «Огляд».", error: false);
+                $"Чистку старих версій призупинено з {a.TimeUtc.ToLocalTime():dd.MM}: {a.Summary}. Відкрийте Сховок → «Головна».", error: false);
         else if (!s.Local.LastRunOk)
             ShowLimited(s.Local, "backup-problems", TimeSpan.FromHours(12), "Сховок: бекап з проблемами", Cap(s.Local.LastRunSummary) + ".", error: false);
     }

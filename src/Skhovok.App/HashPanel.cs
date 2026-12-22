@@ -6,28 +6,30 @@ using Skhovok.Core.Repo;
 namespace Skhovok.App;
 
 /// <summary>
-/// Перевірка хешу файлу — самостійно, без зовнішніх програм. Працює і як вкладка головного вікна
+/// Перевірка хешу файлу — самостійно, без зовнішніх програм. Працює і як сторінка головного вікна
 /// (тоді вміє ще звірити файл з його версією в бекапі), і як окреме вікно: <c>Skhovok.exe hash</c>.
 /// </summary>
 internal sealed class HashPanel : UserControl
 {
     private readonly Session? _s;
-    private readonly TextBox _path = new() { Width = 620, Margin = new Padding(0, 8, 6, 0) };
-    private readonly TextBox _expected = new() { Width = 760, Font = new Font("Consolas", 10f), Margin = new Padding(0, 4, 0, 8) };
-    private readonly FlowLayoutPanel _algos = new() { AutoSize = true, WrapContents = true, MaximumSize = new Size(1010, 0), Margin = new Padding(0, 0, 0, 4) };
-    private readonly Button _checkSums = Ui.Secondary("Перевірити файл сум…");
-    private readonly Button _makeSums = Ui.Secondary("Створити файл сум для теки…");
-    private readonly Button _run = Ui.Primary("Обчислити");
-    private readonly Button _fromBackup = Ui.Secondary("Звірити з бекапом");
-    private readonly Button _copy = Ui.Secondary("Копіювати");
-    private readonly ProgressBar _bar = new() { Width = 760, Height = 14, Margin = new Padding(0, 4, 0, 4), Maximum = 1000 };
+    private readonly TextBox _path = Ui.Field(500);
+    private readonly TextBox _expected = Ui.Field(690);
+    private readonly FlowLayoutPanel _algos = Ui.Row();
+    private readonly Btn _checkSums = Ui.Secondary("Перевірити за файлом сум…");
+    private readonly Btn _makeSums = Ui.Secondary("Створити файл сум для теки…");
+    private readonly Btn _run = Ui.Primary("Перевірити");
+    private readonly Btn _fromBackup = Ui.Secondary("Порівняти з бекапом");
+    private readonly Btn _copy = Ui.Link("Копіювати результат");
+    private readonly Card _result = new("Результат") { Visible = false };
+    private readonly Bar _bar = new() { Width = Ui.ContentWidth - Ui.Px(40), Margin = new Padding(0, Ui.Px(4), 0, Ui.Px(4)) };
     private readonly Label _verdict = Ui.Text("", 11f, FontStyle.Bold);
     private readonly TextBox _out = new()
     {
-        Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Width = 1010, Height = 150, // KUPINA-512 — 128 символів, має влазити цілим
-        Font = new Font("Consolas", 9f), BackColor = Color.White,
+        Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Width = Ui.ContentWidth - Ui.Px(40), Height = Ui.Px(210),
+        Font = new Font("Consolas", 9f), BackColor = Theme.Colors.Field, ForeColor = Theme.Colors.Text, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Подробиці",
     };
     private readonly System.Windows.Forms.Timer _tick = new() { Interval = 200 };
+    private readonly Panel _page;
     private CancellationTokenSource? _cts;
     private long _done, _total;
 
@@ -35,56 +37,48 @@ internal sealed class HashPanel : UserControl
     {
         _s = session;
         Dock = DockStyle.Fill;
-        AutoScroll = true;
-        BackColor = Color.White;
+        BackColor = Theme.Colors.Back;
         AllowDrop = true;
 
-        var col = Ui.Column();
-        col.Dock = DockStyle.Top;
-        col.Controls.Add(Ui.Text("Перевірка хешу файлу", 12f, FontStyle.Bold));
-        col.Controls.Add(Ui.Text("Рахує сам Сховок, без зовнішніх програм; назви алгоритмів — як у HASH_Counter. Файл можна перетягнути сюди.", color: Ui.Muted));
-
-        var r1 = Ui.Row();
         var browse = Ui.Secondary("Обрати файл…");
         browse.Click += (_, _) =>
         {
-            using var d = new OpenFileDialog { Title = "Файл для перевірки хешу", CheckFileExists = true };
+            using var d = new OpenFileDialog { Title = "Файл для перевірки", CheckFileExists = true };
             if (d.ShowDialog(this) == DialogResult.OK) _path.Text = d.FileName;
         };
-        r1.Controls.AddRange([_path, browse]);
-        col.Controls.Add(r1);
+        _path.PlaceholderText = "перетягніть сюди файл або натисніть «Обрати файл…»";
+        _path.AccessibleName = "Файл";
+        _expected.PlaceholderText = "вставте хеш із сайту чи листа, якщо він є";
+        _expected.AccessibleName = "Хеш для звірки";
+        _expected.Font = new Font("Consolas", 10f);
 
         var tips = new ToolTip();
         foreach (var a in FileHasher.All)
         {
-            var cb = new CheckBox
-            {
-                Text = a.Id, Tag = a.Id, AutoSize = true, Margin = new Padding(0, 4, 14, 2),
-                Checked = FileHasher.DefaultIds.Contains(a.Id),
-            };
+            var cb = Ui.Check(a.Id);
+            cb.Tag = a.Id;
+            cb.Margin = new Padding(0, Ui.Px(3), Ui.Px(14), Ui.Px(3));
+            cb.Checked = FileHasher.DefaultIds.Contains(a.Id);
             tips.SetToolTip(cb, a.Title);
             _algos.Controls.Add(cb);
         }
-        col.Controls.Add(_algos);
-
-        col.Controls.Add(Ui.Text("Очікуваний хеш (необов'язково) — Сховок сам визначить алгоритм і порядок байтів:"));
-        col.Controls.Add(_expected);
-
-        var r2 = Ui.Row();
         _run.Click += (_, _) => { if (_cts is null) Compute(); else _cts.Cancel(); };
         _fromBackup.Click += async (_, _) => await CompareWithBackup();
         _fromBackup.Visible = _s is not null;
         _copy.Click += (_, _) => { if (_out.TextLength > 0) Clipboard.SetText(_out.Text); };
         _checkSums.Click += (_, _) => CheckSumsFile();
         _makeSums.Click += (_, _) => MakeSumsFiles();
-        r2.WrapContents = true; // у вузькому вікні кнопки переносяться, а не ховаються за край
-        r2.MaximumSize = new Size(1010, 0);
-        r2.Controls.AddRange([_run, _fromBackup, _checkSums, _makeSums, _copy]);
-        col.Controls.Add(r2);
-        col.Controls.Add(_bar);
-        col.Controls.Add(_verdict);
-        col.Controls.Add(_out);
-        Controls.Add(col);
+
+        var file = new Card("Який файл перевірити?");
+        file.Controls.AddRange([Ui.Row(_path, browse), Ui.Text("Хеш, який має вийти (необов'язково)"), _expected,
+            Ui.Hint("Сховок сам розпізнає, яким алгоритмом пораховано цей хеш."), Ui.Row(_run, _fromBackup)]);
+        file.Controls.Add(new Expander("Додатково", Ui.Text("Які хеші рахувати"), _algos,
+            Ui.Text("Багато файлів одразу"), Ui.Row(_checkSums, _makeSums)));
+        _result.Controls.AddRange([_bar, _verdict, _out, _copy]);
+        Controls.Add(_page = MainForm.PageOf("Перевірка файлу",
+            _s is null ? "Чи не зіпсувався файл і чи справжній він: порівняйте його хеш із тим, що вказав автор."
+                       : "Чи не зіпсувався файл і чи справжній він: порівняйте його з копією в бекапі або з хешем, який вказав автор.", file, _result));
+        _page.Dock = DockStyle.Fill;
 
         _tick.Tick += (_, _) => { if (_total > 0) _bar.Value = (int)Math.Min(1000, 1000 * Interlocked.Read(ref _done) / _total); };
         DragEnter += (_, e) => e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
@@ -99,7 +93,7 @@ internal sealed class HashPanel : UserControl
     private bool Begin(string what)
     {
         var path = _path.Text.Trim().Trim('"');
-        if (!File.Exists(path)) { Ui.Error(this, "Оберіть наявний файл."); return false; }
+        if (!File.Exists(path)) { Ui.Note(this, "Оберіть файл", path.Length == 0 ? "Спершу оберіть файл, який перевірити." : $"Файлу «{path}» немає."); return false; }
         _path.Text = path;
         BeginWork(what, new FileInfo(path).Length);
         return true;
@@ -108,6 +102,7 @@ internal sealed class HashPanel : UserControl
     private void BeginWork(string what, long total)
     {
         _cts = new CancellationTokenSource();
+        _result.Visible = true;
         _done = 0;
         _total = Math.Max(1, total);
         _bar.Value = 0;
@@ -124,7 +119,7 @@ internal sealed class HashPanel : UserControl
         _tick.Stop();
         _cts?.Dispose();
         _cts = null;
-        _run.Text = "Обчислити";
+        _run.Text = "Перевірити";
         _fromBackup.Enabled = _checkSums.Enabled = _makeSums.Enabled = true;
     }
 
@@ -184,15 +179,14 @@ internal sealed class HashPanel : UserControl
     private async void MakeSumsFiles()
     {
         var algos = Chosen().Where(a => ChecksumFile.Extensions.Values.Contains(a)).ToList();
-        if (algos.Count == 0) { Ui.Error(this, "Позначте хоча б один алгоритм (MD5, SHA-256, Купина…)."); return; }
+        if (algos.Count == 0) { Ui.Note(this, "Не вибрано жодного хешу", "Позначте хоча б один у «Додатково», наприклад SHA-256."); return; }
         using var d = new FolderBrowserDialog { Description = "Тека, для файлів якої створити контрольні суми", UseDescriptionForTitle = true };
         if (d.ShowDialog(this) != DialogResult.OK) return;
         var folder = d.SelectedPath;
         var name = new DirectoryInfo(folder).Name.TrimEnd(':', '\\');
         var targets = algos.Select(a => Path.Combine(folder, name + ChecksumFile.ExtensionFor(a))).ToList();
         var existing = targets.Where(File.Exists).ToList();
-        if (existing.Count > 0 && MessageBox.Show(this, "Замінити наявні файли сум?\n\n" + string.Join("\n", existing), "Сховок",
-                MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+        if (existing.Count > 0 && !Ui.Ask(this, "Замінити наявні файли сум?", string.Join("\n", existing), "Замінити", danger: true)) return;
         long total;
         try { total = Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length) * algos.Count; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Ui.Error(this, ex.Message); return; }
@@ -214,7 +208,7 @@ internal sealed class HashPanel : UserControl
             }
             _bar.Value = _bar.Maximum;
             _verdict.ForeColor = Ui.Good;
-            _verdict.Text = "✓ Файли сум створено. Перевірити їх можна тут же — «Перевірити файл сум…».";
+            _verdict.Text = "✓ Файли сум створено. Перевірити їх можна тут же — «Перевірити за файлом сум…».";
             _out.Text = string.Join("\r\n", lines);
         }
         catch (Exception ex) { Fail(ex); }
@@ -229,13 +223,13 @@ internal sealed class HashPanel : UserControl
         if (ex is not OperationCanceledException) Log.Write("Перевірка хешу: " + ex);
     }
 
-    /// <summary>Те саме, що кнопка «Обчислити» (для рендеру вкладки в тестах).</summary>
+    /// <summary>Хеш для звірки (для рендеру сторінки в тестах).</summary>
     internal void SetExpected(string hex) => _expected.Text = hex;
 
     internal async void Compute()
     {
         var algos = Chosen();
-        if (algos.Count == 0) { Ui.Error(this, "Позначте хоча б один алгоритм."); return; }
+        if (algos.Count == 0) { Ui.Note(this, "Не вибрано жодного хешу", "Позначте хоча б один у «Додатково», наприклад SHA-256."); return; }
         if (!Begin("Рахую…")) return;
         var path = _path.Text;
         var ct = _cts!.Token;
@@ -254,23 +248,23 @@ internal sealed class HashPanel : UserControl
                 if (hit is null)
                 {
                     _verdict.ForeColor = Ui.Bad;
-                    _verdict.Text = "✗ НЕ ЗБІГАЄТЬСЯ з жодним із обчислених хешів.";
+                    _verdict.Text = "✗ Не збігається: файл інший або пошкоджений.";
                     lines.Add("");
                     lines.Add("Очікувався: " + FileHasher.Normalize(exp));
-                    lines.Add("Якщо хеш іншим алгоритмом — позначте його і обчисліть знову.");
+                    lines.Add("Якщо це хеш іншого алгоритму, позначте його в «Додатково» і перевірте ще раз.");
                 }
                 else
                 {
                     _verdict.ForeColor = Ui.Good;
                     _verdict.Text = how == HashMatch.Match
-                        ? $"✓ Збігається ({hit.AlgorithmId})."
+                        ? $"✓ Збігається ({hit.AlgorithmId}). Файл справжній і цілий."
                         : $"✓ Збігається ({hit.AlgorithmId}, байти у зворотному порядку — як у .hash-файлах).";
                 }
             }
             else
             {
                 _verdict.ForeColor = Ui.Good;
-                _verdict.Text = "Готово. Для звірки вставте очікуваний хеш і натисніть «Обчислити» ще раз.";
+                _verdict.Text = "Готово. Щоб звірити, вставте хеш у поле вище й натисніть «Перевірити» ще раз.";
             }
             if (res.Any(r => r.AlgorithmId.StartsWith("GOST", StringComparison.Ordinal)))
                 lines.Add("\r\nГОСТ показано у стандартному порядку байтів; зворотний порядок теж розпізнається при звірці.");
@@ -302,7 +296,7 @@ internal sealed class HashPanel : UserControl
             if (found is not { } f)
             {
                 _verdict.ForeColor = Ui.Bad;
-                _verdict.Text = "Цього файлу немає в жодній версії бекапу (або він поза теками, що зберігаються).";
+                _verdict.Text = "Цього файлу немає в жодній копії: він не в тих теках, що зберігаються.";
                 return;
             }
             _verdict.Text = "Рахую Купину-512 файлу на диску…";
@@ -313,7 +307,7 @@ internal sealed class HashPanel : UserControl
             _verdict.ForeColor = same ? Ui.Good : Ui.Bad;
             _verdict.Text = same
                 ? "✓ Файл на диску такий самий, як у бекапі."
-                : "✗ Файл на диску ВІДРІЗНЯЄТЬСЯ від версії в бекапі (змінений або пошкоджений).";
+                : "✗ Файл на диску відрізняється від копії в бекапі: його змінили або пошкодили.";
             var disk = new FileInfo(path);
             _out.Text = string.Join("\r\n",
                 path,
@@ -325,7 +319,7 @@ internal sealed class HashPanel : UserControl
                 "",
                 "KUPINA-512 у бекапі: " + inBackup,
                 "KUPINA-512 на диску: " + res[0].Hex,
-                same ? "" : "\r\nПотрібна версія з бекапу — вкладка «Версії» → оберіть дату → «Відновити».");
+                same ? "" : "\r\nПотрібна версія з бекапу? «Відновити» → оберіть дату → файл.");
         }
         catch (Exception ex) { Fail(ex); }
         finally { End(); }
@@ -343,10 +337,11 @@ internal sealed class HashForm : Form
 {
     public HashForm(string? file)
     {
-        Text = AppInfo.Title("перевірка хешу файлу");
+        Text = AppInfo.Title("перевірка файлу");
         Icon = AppIcon.Get();
         StartPosition = FormStartPosition.CenterScreen;
-        Size = new Size(1100, 700); // ширина як у головного вікна — рядок алгоритмів і KUPINA-512 вміщаються
+        BackColor = Theme.Colors.Back;
+        Size = new Size(Ui.ContentWidth + Ui.Px(90), Ui.Px(700));
         Font = new Font("Segoe UI", 9.75f);
         var p = new HashPanel(null);
         if (file is not null) p.SetFile(file);

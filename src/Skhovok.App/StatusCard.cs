@@ -1,49 +1,56 @@
 namespace Skhovok.App;
 
-internal enum StatusLevel { Good, Warn, Bad }
+internal enum StatusLevel { Good, Info, Warn, Bad }
 
-/// <summary>Картка стану на «Огляді»: кольорова смуга ліворуч, заголовок і пояснення — відповідь одним поглядом.</summary>
-internal sealed class StatusCard : TableLayoutPanel
+/// <summary>
+/// Картка стану на головній: знак, заголовок, пояснення і кнопка «що робити далі» — відповідь одним поглядом.
+/// Рівень видно не лише за кольором, а й за знаком і словами.
+/// </summary>
+internal sealed class StatusCard : Card
 {
-    private readonly Panel _strip = new() { Width = 8, Dock = DockStyle.Fill, Margin = new Padding(0) };
-    private readonly Label _title = new() { AutoSize = true, Font = new Font("Segoe UI", 16f, FontStyle.Bold), Margin = new Padding(0, 0, 0, 2) };
-    private readonly Label _text = new() { AutoSize = true, Font = new Font("Segoe UI", 10.5f), MaximumSize = new Size(760, 0), Margin = new Padding(0) };
+    private readonly Label _icon = new() { AutoSize = true, Font = Glyph.Font(26), Margin = new Padding(0, Ui.Px(5), Ui.Px(16), 0), UseMnemonic = false };
+    private readonly Label _title = Ui.Text("", 16f, FontStyle.Bold);
+    private readonly Label _text = Ui.Text("", 10.5f);
+    private readonly FlowLayoutPanel _actions = Ui.Row();
 
     public StatusCard()
     {
         ColumnCount = 2;
-        RowCount = 1;
-        AutoSize = true;
-        AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        MinimumSize = new Size(800, 0);
-        Margin = new Padding(0, 0, 0, 10);
-        ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 8));
         ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        var body = new FlowLayoutPanel
-        {
-            FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false,
-            Padding = new Padding(16, 12, 18, 14), Margin = new Padding(0), BackColor = Color.Transparent,
-        };
-        body.Controls.Add(_title);
-        body.Controls.Add(_text);
-        Controls.Add(_strip, 0, 0);
+        ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        Padding = new Padding(Ui.Px(20), Ui.Px(16), Ui.Px(20), Ui.Px(16));
+        var body = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0) };
+        _title.MaximumSize = _text.MaximumSize = _actions.MaximumSize = new Size(Ui.ContentWidth - Ui.Px(110), 0);
+        _actions.Margin = new Padding(0, Ui.Px(4), 0, 0);
+        body.Controls.AddRange([_title, _text, _actions]);
+        Controls.Add(_icon, 0, 0);
         Controls.Add(body, 1, 0);
     }
 
-    public void Show(StatusLevel level, string title, string text)
+    public static (string Glyph, Color Strong, Color Soft) Look(StatusLevel level) => level switch
     {
-        var (strong, soft) = level switch
-        {
-            StatusLevel.Good => (Ui.Good, Color.FromArgb(232, 246, 237)),
-            StatusLevel.Warn => (Ui.Warn, Color.FromArgb(254, 245, 225)),
-            _ => (Ui.Bad, Color.FromArgb(253, 234, 234)),
-        };
-        var mark = level switch { StatusLevel.Good => "✔ ", StatusLevel.Warn => "⚠ ", _ => "✖ " };
-        _strip.BackColor = strong;
-        BackColor = soft;
-        _title.ForeColor = strong;
-        _title.Text = mark + title;
+        StatusLevel.Good => (Glyph.Good, Theme.Colors.Good, Theme.Colors.GoodSoft),
+        StatusLevel.Info => (Glyph.Info, Theme.Colors.Accent, Theme.Colors.AccentSoft),
+        StatusLevel.Warn => (Glyph.Warn, Theme.Colors.Warn, Theme.Colors.WarnSoft),
+        _ => (Glyph.Bad, Theme.Colors.Bad, Theme.Colors.BadSoft),
+    };
+
+    public void Show(StatusLevel level, string title, string text, params Control[] actions)
+    {
+        SuspendLayout();
+        var (glyph, strong, soft) = Look(level);
+        Fill = soft;
+        Edge = strong;
+        _icon.Text = glyph;
+        _icon.ForeColor = _title.ForeColor = strong;
+        _title.Text = title;
         _text.Text = text;
-        _text.ForeColor = Color.FromArgb(40, 44, 52);
+        if (!_actions.Controls.Cast<Control>().SequenceEqual(actions))
+        {
+            _actions.Controls.Clear();
+            _actions.Controls.AddRange(actions);
+        }
+        _actions.Visible = actions.Length > 0;
+        ResumeLayout(true);
     }
 }

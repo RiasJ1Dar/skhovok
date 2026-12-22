@@ -22,7 +22,7 @@ public static partial class AgentDiscovery
 
     /// <param name="home">Тека користувача (%USERPROFILE%).</param>
     /// <param name="appData">%APPDATA% (Roaming) — там список сховищ Obsidian.</param>
-    /// <param name="existing">Шляхи, що вже є у «Що зберігати».</param>
+    /// <param name="existing">Шляхи, що вже є у «Мої файли».</param>
     public static List<SourceCandidate> Find(string home, string appData, IEnumerable<string> existing)
     {
         var have = existing.Select(Normalize).Where(p => p.Length > 0).ToList();

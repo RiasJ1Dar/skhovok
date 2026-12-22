@@ -1,12 +1,14 @@
 using Skhovok.Core.Backup;
 using Skhovok.Core.Repo;
+using Skhovok.Core.Settings;
 using Skhovok.Core.Storage;
 
 namespace Skhovok.App;
 
 /// <summary>
-/// Діагностика розмітки: малює вікна в PNG без участі людини. Працює ЛИШЕ з SKHOVOK_HOME
-/// (ізольований стан) і тимчасовим сховищем — справжні налаштування і дані не зачіпаються.
+/// Діагностика розмітки: малює всі сторінки й вікна в PNG без участі людини, у кожній темі — окрема тека.
+/// Теми перемикаються так само, як це робить людина (вікно перевідкривається), тож перевіряється і саме перемикання.
+/// Працює ЛИШЕ з SKHOVOK_HOME (ізольований стан) і тимчасовим сховищем — справжні налаштування і дані не зачіпаються.
 /// </summary>
 internal static class UiRender
 {
@@ -18,6 +20,13 @@ internal static class UiRender
             return 2;
         }
         Directory.CreateDirectory(outDir);
+        var weak = Theme.ContrastProblems().ToList();
+        File.WriteAllLines(Path.Combine(outDir, "contrast.txt"), weak.Count == 0 ? ["усі пари кольорів читаються"] : weak);
+        Assert(weak.Count == 0, "замало контрасту: " + string.Join("; ", weak));
+        Assert(MainForm.OnlySkippedFiles(false, "Бекап за розкладом", "знімок 2026-12-20: файлів 145 764, нових 1,2 ГБ, помилок 3; повна перевірка OK") == 3 &&
+               MainForm.OnlySkippedFiles(false, "Бекап", "знімок x: файлів 5, нових 0 Б, помилок 1; ШВИДКА ПЕРЕВІРКА: проблем 2") == 0 &&
+               MainForm.OnlySkippedFiles(false, "Бекап", "Немає мережі") == 0, "пропущені файли розпізнано хибно");
+
         var work = Path.Combine(Path.GetTempPath(), "skhovok-ui-" + Guid.NewGuid().ToString("N")[..8]);
         var data = Path.Combine(work, "Документи");
         Directory.CreateDirectory(Path.Combine(data, "Тека-1"));
@@ -25,17 +34,15 @@ internal static class UiRender
         File.WriteAllBytes(Path.Combine(data, "звіт.pdf"), new byte[200_000]);
 
         var (repo, code) = Repository.Create(new FolderStorage(Path.Combine(work, "сховище")), "тестовий пароль для розмітки");
-        Render(new SetupForm(LocalState.Load()), Path.Combine(outDir, "0-setup.png"));
-        Render(new RecoveryCodeForm(code, Path.Combine(work, "сховище")), Path.Combine(outDir, "1-recovery.png"));
-
+        var blank = LocalState.Load();
         using var session = Session.Start(LocalState.Load(), repo, rememberKey: false);
         var single = Path.Combine(work, "кошторис.xlsx");
         File.WriteAllBytes(single, new byte[30_000]);
-        session.UpdateSettings(s => s.Sources = [new() { Name = "Документи", Path = data }, new() { Name = "Проєкт", Path = work, Profile = Core.Settings.SourceProfile.Code, ExtraExcludes = ["vendor/winapi*"] },
+        session.UpdateSettings(s => s.Sources = [new() { Name = "Документи", Path = data }, new() { Name = "Проєкт", Path = work, Profile = SourceProfile.Code, ExtraExcludes = ["vendor/winapi*"] },
                      new() { Name = "кошторис", Path = single }]);
         session.Backup(new BackupProgress(), CancellationToken.None);
 
-        // Друга версія з масовою зміною: на «Огляді» — картка тривоги, у вікнах порівняння й пошуку — що показати.
+        // Друга версія з масовою зміною: на «Головній» — картка тривоги, у вікнах порівняння й пошуку — що показати.
         // Друга копія — в окремій тимчасовій теці: так через Session.Backup проходить і її оновлення.
         var mirrorDir = Path.Combine(Path.GetTempPath(), "skhovok-ui-mirror-" + Guid.NewGuid().ToString("N")[..8]);
         File.WriteAllText(Path.Combine(data, "Тека-1", "акт.txt"), "змінено після першого бекапу");
@@ -51,68 +58,153 @@ internal static class UiRender
             $"mirror={session.LastMirror}\nlastRun={session.Local.LastRunOk} {session.Local.LastRunSummary}\n" +
             $"mirrorFiles={Directory.EnumerateFiles(mirrorDir, "*", SearchOption.AllDirectories).Count()}\n");
         Assert(Throws(() => session.Prune(new BackupProgress(), CancellationToken.None)), "чистка під час тривоги має бути заборонена");
+        var alert = session.ActiveGuard!;
 
         // Справжній цикл повідомлень, як у робочому запуску: кроки йдуть таймером, а не DoEvents.
-        var main = new MainForm(session);
-        var tabs = main.Controls.OfType<TabControl>().Single();
+        Theme.Apply(ThemeMode.Light);
+        var shell = new Shell(session, new MainForm.View(PageId.Home, new Rectangle(-4000, -3000, Ui.Px(1060), Ui.Px(740)), false, null));
+        MainForm Main() => (MainForm)shell.MainForm!;
         var steps = new Queue<Action>();
-        for (int i = 0; i < tabs.TabCount; i++)
+        void Wait(int n) { for (int i = 0; i < n; i++) steps.Enqueue(() => { }); }
+
+        foreach (var (mode, dir) in new[] { (ThemeMode.Light, "світла"), (ThemeMode.Dark, "темна"), (ThemeMode.Amoled, "amoled") })
         {
-            int idx = i;
-            steps.Enqueue(() => tabs.SelectedIndex = idx);
-            if (tabs.TabPages[idx].Text == "Версії")
+            var to = Path.Combine(outDir, dir);
+            Directory.CreateDirectory(to);
+            void Shot(string name) => steps.Enqueue(() => Snap(Main(), Path.Combine(to, name + ".png")));
+
+            steps.Enqueue(() => { if (Theme.Mode != mode) Main().SwitchTheme(mode); });
+            Wait(2);
+            steps.Enqueue(() =>
             {
-                ListView List() => tabs.TabPages[idx].Controls.OfType<SplitContainer>().Single().Panel1.Controls.OfType<ListView>().Single();
-                TreeView Tree() => tabs.TabPages[idx].Controls.OfType<SplitContainer>().Single().Panel2.Controls.OfType<TreeView>().Single();
-                steps.Enqueue(() => { if (List().Items.Count > 0) List().Items[0].Selected = true; });
-                steps.Enqueue(() => { });
-                steps.Enqueue(() => { if (Tree().Nodes.Count > 0) Tree().Nodes[0].Expand(); });
-            }
-            if (tabs.TabPages[idx].Text == "Перевірка хешу")
+                Assert(Theme.Mode == mode && Main().BackColor == Theme.Colors.Back, "тему не застосовано: " + mode);
+                Render(new SetupForm(blank), Path.Combine(to, "0-майстер.png"));
+                Render(new RecoveryCodeForm(code, Path.Combine(work, "сховище")), Path.Combine(to, "0-ключ.png"));
+                Render(Dialog.Sample(), Path.Combine(to, "0-питання.png"));
+                Render(new PasswordForm(_ => { }), Path.Combine(to, "0-пароль.png"));
+            });
+            // Головна в кожному стані, який бачить людина.
+            steps.Enqueue(() => { session.Local.GuardAlerts[repo.Config.RepoId] = alert; session.Local.Save(); Main().Go(PageId.Home); Main().RefreshOverview(); });
+            Shot("1-головна-тривога");
+            steps.Enqueue(() => { session.AcknowledgeGuard(); Main().RefreshOverview(); });
+            Shot("1-головна-крок-3");
+            steps.Enqueue(() => Main().ShowState(StatusLevel.Good, "Усе гаразд", "Останній бекап — сьогодні о 21:04. Наступний — неділя, 27.12 о 21:00."));
+            Shot("1-головна-гаразд");
+            steps.Enqueue(() =>
             {
-                var hp = tabs.TabPages[idx].Controls.OfType<HashPanel>().Single();
-                var pdf = Path.Combine(data, "звіт.pdf");
-                steps.Enqueue(() => { hp.SetFile(pdf); _ = hp.CompareWithBackup(); });
-                steps.Enqueue(() => { });
-                steps.Enqueue(() => { });
-                steps.Enqueue(() => Snap(main, Path.Combine(outDir, $"{idx + 2}-хеш-звірка-з-бекапом.png")));
-                steps.Enqueue(() => { hp.SetExpected(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(pdf)))); hp.Compute(); });
-                steps.Enqueue(() => { });
-                steps.Enqueue(() => { });
-            }
-            steps.Enqueue(() => Snap(main, Path.Combine(outDir, $"{idx + 2}-{tabs.TabPages[idx].Text}.png")));
-            if (tabs.TabPages[idx].Text is "Обслуговування" or "Про програму")
+                var f = new Core.Update.OtaFile("Skhovok.exe", new string('0', 128), 54_523_914);
+                Main().ShowUpdateOffer(new(new(2, "Skhovok", "0.6.1", [f]), [f], new Uri(AppInfo.Source + "/releases/tag/v0.6.1"), [], ""));
+                Main().ShowState(StatusLevel.Warn, "Бекап зроблено, але 1 файл пропущено", "Решту збережено сьогодні о 21:04. Зазвичай такий файл саме тримала відкритим інша програма, і наступного разу він збережеться. Назва — в журналі.");
+            });
+            Shot("1-головна-оновлення");
+            steps.Enqueue(() => { Main().ShowUpdateOffer(null); Main().RefreshOverview(); Main().Go(PageId.Files); });
+            Shot("2-файли");
+            steps.Enqueue(() => Main().Go(PageId.Restore));
+            Wait(3);
+            steps.Enqueue(() => Main().ExpandFirst());
+            Wait(1);
+            Shot("3-відновити");
+            foreach (var (page, name) in new[] { (PageId.Settings, "4-налаштування"), (PageId.About, "7-про-програму") })
             {
-                steps.Enqueue(() => tabs.TabPages[idx].AutoScrollPosition = new Point(0, 10_000));
-                steps.Enqueue(() => Snap(main, Path.Combine(outDir, $"{idx + 2}-{tabs.TabPages[idx].Text}-низ.png")));
+                steps.Enqueue(() => Main().Go(page));
+                for (int part = 0; part < 4; part++)
+                {
+                    int y = part * Ui.Px(560);
+                    if (part == 1) steps.Enqueue(() => { foreach (var x in Expanders(Main().PageControl(page))) x.Open = true; });
+                    steps.Enqueue(() => ((ScrollableControl)Main().PageControl(page)).AutoScrollPosition = new Point(0, y));
+                    Shot($"{name}-{part + 1}");
+                }
             }
+            steps.Enqueue(() =>
+            {
+                Main().Go(PageId.Hash);
+                var hp = (HashPanel)Main().PageControl(PageId.Hash);
+                hp.SetFile(Path.Combine(data, "звіт.pdf"));
+                hp.SetExpected(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(Path.Combine(data, "звіт.pdf")))));
+                hp.Compute();
+            });
+            Wait(3);
+            Shot("5-перевірка-файлу");
+            steps.Enqueue(() => _ = ((HashPanel)Main().PageControl(PageId.Hash)).CompareWithBackup());
+            Wait(3);
+            Shot("5-звірка-з-бекапом");
+            steps.Enqueue(() => Main().Go(PageId.Log));
+            Shot("6-журнал");
+            steps.Enqueue(() =>
+            {
+                var names = Snapshot.List(session.Repo);
+                Render(new DiffForm(Snapshot.Load(session.Repo, names[^2]), Snapshot.Load(session.Repo, names[^1])), Path.Combine(to, "8-порівняння.png"));
+                Render(new SearchForm(names.Select(n => Snapshot.Load(session.Repo, n)).ToList(), "акт"), Path.Combine(to, "8-пошук.png"));
+            });
         }
+        // Жива операція: хід, правка списку під час неї, «Зупинити» і справжній бекап з вікна.
+        var gate = new ManualResetEventSlim();
         steps.Enqueue(() =>
         {
-            var names = Snapshot.List(session.Repo);
-            Render(new DiffForm(Snapshot.Load(session.Repo, names[^2]), Snapshot.Load(session.Repo, names[^1])), Path.Combine(outDir, "9-порівняння.png"));
-            Render(new SearchForm(names.Select(n => Snapshot.Load(session.Repo, n)).ToList(), "акт"), Path.Combine(outDir, "9-пошук.png"));
+            Main().Go(PageId.Home);
+            Main().RunOp("Бекап", (p, ct) =>
+            {
+                (p.Phase, p.CurrentFile) = ("Зберігаю файли", Path.Combine(data, "звіт.pdf"));
+                (p.FilesTotal, p.FilesDone, p.BytesTotal, p.BytesDone, p.BytesNew, p.BytesUploaded) = (1200, 430, 9_000_000_000, 3_100_000_000, 800_000_000, 500_000_000);
+                for (int i = 0; !gate.IsSet; i++) { Interlocked.Add(ref p.BytesDone, 2_000_000); ct.WaitHandle.WaitOne(50); }
+                return "Проба завершена.";
+            });
         });
-        steps.Enqueue(() => { session.AcknowledgeGuard(); main.RefreshOverview(); tabs.SelectedIndex = 0; });
-        steps.Enqueue(() => { });
-        steps.Enqueue(() => Snap(main, Path.Combine(outDir, "9-огляд-після-зняття-тривоги.png")));
-        // Пропозиція оновлення — без мережі: штучна, лише щоб побачити банер.
+        Wait(5);
+        steps.Enqueue(() => Snap(Main(), Path.Combine(outDir, "9-хід-бекапу.png")));
         steps.Enqueue(() =>
         {
-            var f = new Core.Update.OtaFile("Skhovok.exe", new string('0', 128), 54_523_914);
-            main.ShowUpdateOffer(new(new(2, "Skhovok", "0.6.1", [f]), [f], new Uri(AppInfo.Source + "/releases/tag/v0.6.1"), [], ""));
+            Main().SetRow(0, false);
+            Assert(Main().Busy && Main().ProgressShown && session.Settings.Sources[0].Enabled, "під час операції налаштування не мають мінятися");
+            gate.Set();
         });
-        steps.Enqueue(() => { });
-        steps.Enqueue(() => Snap(main, Path.Combine(outDir, "10-огляд-оновлення.png")));
-        steps.Enqueue(main.Close);
-        var timer = new System.Windows.Forms.Timer { Interval = 400 };
-        timer.Tick += (_, _) => { if (steps.Count > 0) steps.Dequeue()(); else timer.Stop(); };
-        main.Shown += (_, _) => timer.Start();
-        Application.Run(main);
+        Wait(2);
+        steps.Enqueue(() =>
+        {
+            Assert(!Main().Busy && !Main().ProgressShown && Main().PhaseText == "Проба завершена.", "операція не завершилась як слід: " + Main().PhaseText);
+            Assert(!session.Settings.Sources[0].Enabled, "правка, зроблена під час операції, загубилась");
+            Main().SetRow(0, true);
+            Assert(session.Settings.Sources[0].Enabled && !Main().Busy, "правка не збереглась одразу");
+            Main().RunOp("Бекап", (_, ct) => { ct.WaitHandle.WaitOne(); ct.ThrowIfCancellationRequested(); return ""; });
+        });
+        Wait(1);
+        steps.Enqueue(() => Main().ClickStop());
+        Wait(2);
+        int copies = 0;
+        steps.Enqueue(() =>
+        {
+            Assert(Main().PhaseText == "Бекап: зупинено.", "«Зупинити» не спрацювало: " + Main().PhaseText);
+            copies = Snapshot.List(session.Repo).Count;
+            Main().StartBackup();
+        });
+        Wait(12);
+        steps.Enqueue(() =>
+        {
+            Snap(Main(), Path.Combine(outDir, "9-бекап-готовий.png"));
+            Assert(!Main().Busy && Main().PhaseText.StartsWith("Бекап готовий") && Snapshot.List(session.Repo).Count == copies + 1, "бекап з вікна: " + Main().PhaseText);
+        });
+        int left = -1;
+        steps.Enqueue(() => { left = Application.OpenForms.Count; Main().Close(); });
+
+        Exception? failed = null;
+        var timer = new System.Windows.Forms.Timer { Interval = 300 };
+        timer.Tick += (_, _) =>
+        {
+            if (steps.Count == 0) { timer.Stop(); return; }
+            try { steps.Dequeue()(); }
+            catch (Exception ex) { failed = ex; timer.Stop(); shell.ExitThread(); }
+        };
+        timer.Start();
+        Application.Run(shell);
         try { Directory.Delete(work, true); } catch (IOException) { }
         try { Directory.Delete(mirrorDir, true); } catch (IOException) { }
+        if (failed is not null) throw new InvalidOperationException("Рендер зупинився: " + failed.Message, failed);
+        Assert(left == 1, $"після зміни тем лишилось відкритих вікон: {left}");
         return 0;
     }
+
+    static IEnumerable<Expander> Expanders(Control c) =>
+        c.Controls.Cast<Control>().SelectMany(x => x is Expander e ? [e] : Expanders(x)).ToList();
 
     static bool Throws(Action a)
     {
@@ -127,16 +219,20 @@ internal static class UiRender
 
     static void Render(Form f, string path)
     {
-        f.StartPosition = FormStartPosition.Manual;
-        f.Location = new Point(-3000, -3000);
-        f.Show();
-        Application.DoEvents();
-        Snap(f, path);
-        f.Close();
+        using (f)
+        {
+            f.StartPosition = FormStartPosition.Manual;
+            f.Location = new Point(-4000, -3000);
+            f.Show();
+            Application.DoEvents();
+            Snap(f, path);
+            f.Close();
+        }
     }
 
     static void Snap(Form f, string path)
     {
+        f.Refresh();
         using var bmp = new Bitmap(f.Width, f.Height);
         f.DrawToBitmap(bmp, new Rectangle(0, 0, f.Width, f.Height));
         bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);

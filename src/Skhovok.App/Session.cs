@@ -330,7 +330,7 @@ public sealed class Session : IDisposable
     }
 
     /// <summary>
-    /// Автопошук: нові теки проєктів Claude Code / Codex, теки самих агентів і сховища Obsidian — одразу у «Що зберігати»
+    /// Автопошук: нові теки проєктів Claude Code / Codex, теки самих агентів і сховища Obsidian — одразу у «Мої файли»
     /// (якщо не вимкнено і людина їх не прибирала). Повертає додане. Конфіг агента, що не читається, — у журнал, не мовчки.
     /// </summary>
     public List<SourceSetting> AutoDiscoverSources(bool evenIfOff = false)
@@ -355,7 +355,7 @@ public sealed class Session : IDisposable
         // Є нове — додаємо вже на свіжій версії під замком (там могло з'явитися щось від агента чи вікна).
         added = UpdateSettings(Discover);
         if (added.Count == 0) return added;
-        Log.Write("Додано автоматично у «Що зберігати»: " + string.Join("; ", added.Select(a => $"{a.Name} = {a.Path}")));
+        Log.Write("Додано автоматично у «Мої файли»: " + string.Join("; ", added.Select(a => $"{a.Name} = {a.Path}")));
         return added;
     }
 
@@ -503,7 +503,7 @@ public sealed class Session : IDisposable
                 if (scheduled)
                 {
                     if (ActiveGuard is not null)
-                        p.Info("Автоматичну чистку пропущено: є непідтверджена підозра на шифрувальник (вкладка «Огляд»).");
+                        p.Info("Автоматичну чистку пропущено: є непідтверджена підозра на шифрувальник (дивіться «Головну»).");
                     else
                     {
                         // Раз на RepackDays — ще й перепаковка: інакше видалені версії майже не звільняють місця.
@@ -585,7 +585,7 @@ public sealed class Session : IDisposable
         {
             if (ActiveGuard is { } g)
                 throw new InvalidOperationException($"Чистку заборонено: є непідтверджена підозра на шифрувальник ({g.Summary}). " +
-                    "Старі версії можуть бути єдиними неушкодженими. На «Огляді» перегляньте зміни і, якщо вони ваші, зніміть тривогу.");
+                    "Старі версії можуть бути єдиними неушкодженими. На «Головній» перегляньте зміни і, якщо вони ваші, зніміть тривогу.");
             var r = new PruneEngine(Repo, p).Run(Settings.Retention, ct: ct);
             MarkRepack();
             Remember("Чистка", true, $"видалено знімків {r.SnapshotsRemoved}, пакетів {r.PacksRemoved}, перепаковано {r.PacksRepacked}, звільнено {Format.Bytes(r.BytesFreed)}");

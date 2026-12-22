@@ -25,9 +25,17 @@ public sealed class SourceSetting
     public List<string> ExtraExcludes { get; set; } = [];
 }
 
+/// <summary>Кольори вікон: як у Windows, світлі, темні або чорні (AMOLED).</summary>
+public enum ThemeMode { System, Light, Dark, Amoled }
+
+public sealed class AppearanceSetting
+{
+    public ThemeMode Theme { get; set; } = ThemeMode.System;
+}
+
 /// <summary>
 /// Самі знаходити, що зберігати: теки Claude Code і Codex, сховища Obsidian і теки проєктів, у яких працювали агенти.
-/// Знайдене одразу додається у «Що зберігати» (перед кожним бекапом і під час запуску програми).
+/// Знайдене одразу додається у «Мої файли» (перед кожним бекапом і під час запуску програми).
 /// </summary>
 public sealed class UpdateSetting
 {
@@ -44,7 +52,7 @@ public sealed class AutoDiscoverSetting
 
 /// <summary>
 /// За замовчуванням — дві версії: найновіша за цей тиждень і за попередній (щоб було куди відкотитися).
-/// Більше історії — збільшити «щотижневих» або додати «щомісячні» у вкладці «Обслуговування».
+/// Більше історії — збільшити «щотижневих» або додати «за місяцями» на сторінці «Налаштування».
 /// </summary>
 public sealed class RetentionPolicy
 {
@@ -167,6 +175,7 @@ public sealed class AppSettings
     public MirrorSetting Mirror { get; set; } = new();
     public AutoDiscoverSetting AutoDiscover { get; set; } = new();
     public UpdateSetting Updates { get; set; } = new();
+    public AppearanceSetting Appearance { get; set; } = new();
     /// <summary>0 — за кількістю ядер.</summary>
     public int Threads { get; set; }
 
@@ -195,7 +204,7 @@ public sealed class AppSettings
     /// <summary>
     /// Початковий список тек для нового сховища. Береться з ЛОКАЛЬНОГО файлу (JSON-масив SourceSetting),
     /// якого немає в репозиторії: які саме теки зберігаються — приватна справа власника ПК.
-    /// Додаються лише теки, що існують. Немає файлу — список порожній, теки додаються у вкладці «Що зберігати».
+    /// Додаються лише теки, що існують. Немає файлу — список порожній, теки додаються на сторінці «Мої файли».
     /// </summary>
     public static AppSettings CreateDefault(string? candidatesFile = null)
     {

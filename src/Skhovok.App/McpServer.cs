@@ -14,7 +14,7 @@ namespace Skhovok.App;
 
 /// <summary>
 /// MCP-сервер (Model Context Protocol, stdio): <c>Skhovok.exe mcp</c>. Дає агентам (Claude, Grok) бачити стан бекапів,
-/// версії й файли в них, запускати бекап і перевірку, відновлювати в порожню теку і керувати списком «Що зберігати».
+/// версії й файли в них, запускати бекап і перевірку, відновлювати в порожню теку і керувати списком «Мої файли».
 ///
 /// Протокол — офіційний SDK ModelContextProtocol.Core: він говорить і ревізією 2026-07-28 (server/discover, версія
 /// в кожному запиті), і старим рукостисканням initialize. Своє тут — лише інструменти (<see cref="McpTools"/>).
@@ -38,7 +38,7 @@ internal static class McpCommand
             ServerInstructions =
                 "Сховок — зашифровані бекапи цього ПК на Google Drive. Спершу status. Довгі операції (backup, check) йдуть " +
                 "окремим процесом — результат дивись у status і log. Відновлення — лише в порожню або нову теку. " +
-                "Список «Що зберігати» змінюй лише на прохання людини.",
+                "Список «Мої файли» змінюй лише на прохання людини.",
             ToolCollection = tools,
         };
         // SDK на невірні аргументи відповідає лише «An error occurred invoking …» — модель з цього не зрозуміє, що
@@ -195,7 +195,7 @@ internal static class McpTools
     public static CallToolResult Sources() => Run("sources", SourcesText);
 
     [McpServerTool(Name = "add_source", Title = "Додати в бекап", ReadOnly = false, Destructive = false, Idempotent = false, OpenWorld = false)]
-    [Description("Додати теку або файл у «Що зберігати» (лише на прохання людини). Профіль: documents — усе; code — без node_modules, bin, obj та ін.; agent — без кешів і файлів входу.")]
+    [Description("Додати теку або файл у «Мої файли» (лише на прохання людини). Профіль: documents — усе; code — без node_modules, bin, obj та ін.; agent — без кешів і файлів входу.")]
     public static CallToolResult AddSource(
         [Description("Повний шлях до теки або файлу.")] string path,
         [Description("Назва теки у версіях; типово — ім'я теки.")] string? name = null,
@@ -203,7 +203,7 @@ internal static class McpTools
         Run("add_source", () => AddSourceText(path, Clean(name), Clean(profile)));
 
     [McpServerTool(Name = "remove_source", Title = "Прибрати з бекапу", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false)]
-    [Description("Прибрати теку чи файл зі «Що зберігати»: нові бекапи її більше не міститимуть (самі файли й уже зроблені версії не чіпаються; автопошук не поверне). Лише на прохання людини.")]
+    [Description("Прибрати теку чи файл з «Моїх файлів»: нові бекапи її більше не міститимуть (самі файли й уже зроблені версії не чіпаються; автопошук не поверне). Лише на прохання людини.")]
     public static CallToolResult RemoveSource([Description("Шлях або назва зі списку sources.")] string source) =>
         Run("remove_source", () => RemoveSourceText(source));
 
@@ -279,7 +279,7 @@ internal static class McpTools
             var s = Open();
             var id = s.Repo.Config.RepoId;
             if (s.ActiveGuard is { } g)
-                sb.AppendLine($"⚠ ТРИВОГА СТОРОЖА ({When(g.TimeUtc)}): {g.Summary}. Чистку зупинено, доки людина не перегляне зміни на «Огляді».");
+                sb.AppendLine($"⚠ ТРИВОГА СТОРОЖА ({When(g.TimeUtc)}): {g.Summary}. Чистку зупинено, доки людина не перегляне зміни на «Головній».");
             sb.AppendLine(local.LastFullCheck(id) is { } fc ? $"Повна перевірка: {When(fc)}." : "Повної перевірки ще не було.");
             if (settings.Mirror.Enabled)
                 sb.AppendLine($"Друга копія: {settings.Mirror.Path}, " + (s.LastMirror is { } m ? $"оновлено {When(m)}." : "ще не оновлювалась."));
@@ -418,14 +418,14 @@ internal static class McpTools
         var forbidden = Forbidden().ToList();
         // Під замком на свіжій версії: вікно чи бекап з автопошуком могли щойно записати своє.
         var src = LocalState.EditSettings(s => SourceEditor.Add(s, path, name, prof, forbidden)).Result;
-        Log.Write($"Агент (MCP) додав у «Що зберігати»: «{src.Name}» = {src.Path} ({src.Profile}).");
+        Log.Write($"Агент (MCP) додав у «Мої файли»: «{src.Name}» = {src.Path} ({src.Profile}).");
         return $"Додано: «{src.Name}» = {src.Path}, профіль {src.Profile.ToString().ToLowerInvariant()}. Потрапить у наступний бекап.";
     }
 
     static string RemoveSourceText(string source)
     {
         var src = LocalState.EditSettings(s => SourceEditor.Remove(s, source)).Result;
-        Log.Write($"Агент (MCP) прибрав зі «Що зберігати»: «{src.Name}» = {src.Path}.");
+        Log.Write($"Агент (MCP) прибрав з «Моїх файлів»: «{src.Name}» = {src.Path}.");
         return $"Прибрано зі списку: «{src.Name}» = {src.Path}. Файли на диску і вже зроблені версії не чіпались.";
     }
 

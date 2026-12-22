@@ -3,74 +3,111 @@ using Skhovok.Core.Storage;
 
 namespace Skhovok.App;
 
-internal static class Ui
+/// <summary>Поле пароля: показати, повторити, і одразу під полем — чого бракує.</summary>
+internal sealed class PasswordFields : TableLayoutPanel
 {
-    public static readonly Color Accent = Color.FromArgb(0, 87, 184);       // синій
-    public static readonly Color AccentSoft = Color.FromArgb(232, 240, 251);
-    public static readonly Color Good = Color.FromArgb(22, 128, 61);
-    public static readonly Color Bad = Color.FromArgb(185, 28, 28);
-    public static readonly Color Warn = Color.FromArgb(180, 95, 6);
-    public static readonly Color Muted = Color.FromArgb(90, 98, 110);
+    public const int MinLength = 12;
+    private readonly TextBox _one = Ui.Field(360), _two = Ui.Field(360);
+    private readonly Label _twoLabel = Ui.Text("Ще раз той самий пароль");
+    private readonly Label _hint = Ui.Hint("");
+    private readonly CheckBox _show = Ui.Check("Показати");
+    private bool _confirm = true, _code;
 
-    public static Label Text(string text, float size = 9.75f, FontStyle style = FontStyle.Regular, Color? color = null) => new()
+    public PasswordFields()
     {
-        Text = text, AutoSize = true, Font = new Font("Segoe UI", size, style), ForeColor = color ?? SystemColors.ControlText,
-        Margin = new Padding(0, 4, 0, 4), MaximumSize = new Size(760, 0),
-    };
-
-    public static Button Primary(string text) => new()
-    {
-        Text = text, AutoSize = true, Padding = new Padding(14, 6, 14, 6), BackColor = Accent, ForeColor = Color.White,
-        FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 10f, FontStyle.Bold), Margin = new Padding(0, 6, 8, 6),
-        FlatAppearance = { BorderSize = 0 },
-    };
-
-    public static Button Secondary(string text) => new()
-    {
-        Text = text, AutoSize = true, Padding = new Padding(10, 4, 10, 4), Margin = new Padding(0, 6, 8, 6),
-    };
-
-    public static TableLayoutPanel Column() => new()
-    {
-        ColumnCount = 1, Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(20),
-    };
-
-    public static FlowLayoutPanel Row() => new()
-    {
-        FlowDirection = FlowDirection.LeftToRight, AutoSize = true, WrapContents = false, Margin = new Padding(0), Dock = DockStyle.Top,
-    };
-
-    public static string DefaultRepoPath()
-    {
-        foreach (var my in new[] { @"G:\Мій диск", @"G:\My Drive" })
-            if (Directory.Exists(my)) return Path.Combine(my, "Skhovok");
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Skhovok");
+        ColumnCount = 1;
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        Margin = new Padding(0);
+        _one.UseSystemPasswordChar = _two.UseSystemPasswordChar = true;
+        _one.AccessibleName = "Пароль";
+        _two.AccessibleName = "Повторення пароля";
+        _show.CheckedChanged += (_, _) => Refresh(null, EventArgs.Empty);
+        _one.TextChanged += Refresh;
+        _two.TextChanged += Refresh;
+        Controls.AddRange([Ui.Row(_one, _show), _twoLabel, _two, _hint]);
+        Refresh(null, EventArgs.Empty);
     }
 
-    public static void Error(IWin32Window owner, string message) =>
-        MessageBox.Show(owner, message, "Сховок", MessageBoxButtons.OK, MessageBoxIcon.Error);
+    /// <summary>Новий пароль (з повторенням і вимогою до довжини) чи вже наявний.</summary>
+    public bool Confirm { set { _confirm = value; Refresh(null, EventArgs.Empty); } }
+    /// <summary>Замість пароля — ключ відновлення: довший і видимий.</summary>
+    public bool RecoveryCode { set { _code = value; _one.Width = Ui.Px(value ? 620 : 360); Refresh(null, EventArgs.Empty); } }
 
-    /// <summary>
-    /// Виконати роботу у фоні і повернути результат У ПОТІК ВІКНА — явно через BeginInvoke,
-    /// не покладаючись на SynchronizationContext (без нього продовження після await іде в пул потоків,
-    /// і будь-яке звернення до контролу падає «called from the wrong thread»).
-    /// </summary>
-    public static Task<T> OffUi<T>(this Control owner, Func<T> work)
+    public string Value => _one.Text;
+    /// <summary>Чому такий пароль не годиться, або null.</summary>
+    public string? Problem =>
+        Value.Length == 0 ? (_code ? "Введіть ключ відновлення." : "Введіть пароль.")
+        : _confirm && Value.Length < MinLength ? $"Закороткий: треба ще {MinLength - Value.Length} {MainForm.Plural(MinLength - Value.Length, "символ", "символи", "символів")}."
+        : _confirm && Value != _two.Text ? (_two.TextLength == 0 ? "Введіть той самий пароль ще раз." : "Паролі не збігаються.")
+        : null;
+
+    public new void Focus() => _one.Focus();
+
+    private void Refresh(object? sender, EventArgs e)
     {
-        var tcs = new TaskCompletionSource<T>();
-        Task.Run(() =>
+        _one.UseSystemPasswordChar = !_code && !_show.Checked;
+        _two.UseSystemPasswordChar = !_show.Checked;
+        _show.Visible = !_code;
+        _twoLabel.Visible = _two.Visible = _hint.Visible = _confirm;
+        var empty = Value.Length == 0;
+        _hint.Text = empty ? $"Щонайменше {MinLength} символів. Найпростіше — фраза з кількох слів, яку ви не забудете." : Problem ?? "Пароль годиться.";
+        _hint.ForeColor = empty ? Ui.Muted : Problem is null ? Ui.Good : Ui.Warn;
+    }
+}
+
+/// <summary>Змінити пароль сховища.</summary>
+internal sealed class PasswordForm : Form
+{
+    public PasswordForm(Action<string> change)
+    {
+        Text = "Новий пароль";
+        Icon = AppIcon.Get();
+        BackColor = Theme.Colors.Back;
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        StartPosition = FormStartPosition.CenterParent;
+        MaximizeBox = MinimizeBox = ShowInTaskbar = false;
+        var fields = new PasswordFields();
+        var ok = Ui.Primary("Змінити пароль");
+        var cancel = Ui.Secondary("Скасувати");
+        cancel.DialogResult = DialogResult.Cancel;
+        ok.Click += (_, _) =>
         {
-            try
-            {
-                var r = work();
-                owner.BeginInvoke(() => tcs.SetResult(r));
-            }
-            catch (Exception ex)
-            {
-                owner.BeginInvoke(() => tcs.SetException(ex));
-            }
-        });
-        return tcs.Task;
+            if (fields.Problem is { } why) { Ui.Note(this, "Пароль ще не готовий", why); return; }
+            try { change(fields.Value); DialogResult = DialogResult.OK; }
+            catch (Exception ex) when (ex is ArgumentException or IOException or InvalidOperationException) { Ui.Error(this, ex.Message); }
+        };
+        var col = Ui.Column();
+        col.Controls.AddRange([Ui.Text("Новий пароль", 13f, FontStyle.Bold), fields, Ui.Row(ok, cancel)]);
+        Controls.Add(col);
+        AcceptButton = ok;
+        CancelButton = cancel;
+    }
+}
+
+/// <summary>Вікно зі списком, який можна прокрутити й скопіювати.</summary>
+internal sealed class TextForm : Form
+{
+    public TextForm(string title, string about, string text)
+    {
+        Text = title;
+        Icon = AppIcon.Get();
+        BackColor = Theme.Colors.Back;
+        Size = new Size(Ui.Px(820), Ui.Px(460));
+        StartPosition = FormStartPosition.CenterParent;
+        MinimizeBox = ShowInTaskbar = false;
+        var head = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, Padding = new Padding(Ui.Px(16), Ui.Px(12), Ui.Px(16), Ui.Px(8)) };
+        head.Controls.Add(Ui.Text(about));
+        var box = new TextBox
+        {
+            Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Dock = DockStyle.Fill, Text = text, BorderStyle = BorderStyle.None,
+            Font = new Font("Consolas", 9.5f), BackColor = Theme.Colors.Card, ForeColor = Ui.Fore,
+        };
+        Controls.Add(box);
+        Controls.Add(head);
+        Shown += (_, _) => box.Select(0, 0);
     }
 }
 
@@ -78,101 +115,126 @@ internal static class Ui
 internal sealed class SetupForm : Form
 {
     private readonly LocalState _local;
-    private readonly RadioButton _create = new() { Text = "Створити нове сховище", AutoSize = true, Checked = true };
-    private readonly RadioButton _connect = new() { Text = "Підключити наявне (новий ПК або після перевстановлення)", AutoSize = true };
-    private readonly TextBox _path = new() { Width = 520 };
-    private readonly TextBox _pass1 = new() { Width = 360, UseSystemPasswordChar = true };
-    private readonly TextBox _pass2 = new() { Width = 360, UseSystemPasswordChar = true };
-    private readonly Label _pass2Label = Ui.Text("Повторіть пароль:");
-    private readonly CheckBox _useRecovery = new() { Text = "Пароль втрачено — увійти ключем відновлення", AutoSize = true, Visible = false };
-    private readonly CheckBox _remember = new() { Text = "Пам'ятати ключ на цьому ПК (потрібно для автоматичного бекапу)", AutoSize = true, Checked = true };
-    private readonly Label _status = Ui.Text("", color: Ui.Muted);
-    private readonly Label _account = Ui.Text("", color: Ui.Good);
-    private readonly Button _ok = Ui.Primary("Далі");
+    private readonly RadioButton _create = Ui.Radio("Почати з нуля — на цьому комп'ютері Сховок ще не робив копій");
+    private readonly RadioButton _connect = Ui.Radio("У мене вже є копії — під'єднатися до них (новий комп'ютер)");
+    private readonly RadioButton _toDrive = Ui.Radio("У моєму Google Drive (радимо)");
+    private readonly RadioButton _toFolder = Ui.Radio("В іншій теці — зовнішній диск, флешка, мережа");
+    private readonly TextBox _folder = Ui.Field(430);
+    private readonly TextBox _driveName = Ui.Field(220);
+    private readonly TableLayoutPanel _drivePart = Part(), _folderPart = Part();
+    private readonly Label _passTitle = Step("");
+    private readonly PasswordFields _pass = new();
+    private readonly CheckBox _useRecovery = Ui.Check("Не пам'ятаю пароль — увійти ключем відновлення");
+    private readonly CheckBox _remember = Ui.Check("Не питати пароль на цьому комп'ютері (потрібно для автоматичного бекапу)");
+    private readonly Label _status = Ui.Hint("");
+    private readonly Label _account = Ui.Inline("", Ui.Good);
+    private readonly Btn _signIn = Ui.Secondary("");
+    private readonly Btn _ok = Ui.Primary("Далі");
 
     public Session? Result { get; private set; }
+
+    static TableLayoutPanel Part() => new() { ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(Ui.Px(22), 0, 0, Ui.Px(4)) };
+
+    static Label Step(string text)
+    {
+        var l = Ui.Text(text, 11f, FontStyle.Bold);
+        l.Margin = new Padding(l.Margin.Left, Ui.Px(14), 0, Ui.Px(4));
+        return l;
+    }
+
+    /// <summary>Перемикачі однієї групи мусять мати спільного батька — інакше вибір «де» скидав би вибір «що».</summary>
+    static TableLayoutPanel Group(params Control[] items)
+    {
+        var g = Part();
+        g.Margin = new Padding(0);
+        g.Controls.AddRange(items);
+        return g;
+    }
 
     public SetupForm(LocalState local)
     {
         _local = local;
-        Text = AppInfo.Title("налаштування сховища");
+        Text = AppInfo.Title("перший запуск");
         Icon = AppIcon.Get();
+        BackColor = Theme.Colors.Back;
         StartPosition = FormStartPosition.CenterScreen;
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
 
-        var col = Ui.Column();
-        col.Controls.Add(Ui.Text("Сховок", 16f, FontStyle.Bold, Ui.Accent));
-        col.Controls.Add(Ui.Text("Зашифровані резервні копії: Калина-512 + AES-256. Без пароля чи ключа відновлення дані не прочитає ніхто.", color: Ui.Muted));
-        col.Controls.Add(_create);
-        col.Controls.Add(_connect);
+        // Де: збережене місце, інакше Google Drive (якщо збірка вміє вхід), інакше тека.
+        var saved = local.RepoPath ?? "";
+        var drive = saved.Length > 0 ? StorageLocation.IsDrive(saved) : StorageLocation.HasClient;
+        _driveName.Text = saved.Length > 0 && drive ? GoogleDriveStorage.RootNameOf(saved) : StorageLocation.DefaultDriveFolder;
+        _driveName.AccessibleName = "Назва теки в Google Drive";
+        _folder.Text = saved.Length > 0 && !drive ? saved : Ui.DefaultRepoPath();
+        _folder.AccessibleName = "Тека для копій";
+        (_toDrive.Checked, _toFolder.Checked) = (drive, !drive);
+        (_connect.Checked, _create.Checked) = (saved.Length > 0, saved.Length == 0);
+        _remember.Checked = true;
 
-        col.Controls.Add(Ui.Text("Де зберігати зашифровані копії:", style: FontStyle.Bold));
-        var pathRow = Ui.Row();
-        // Вхід у Google уже виконано — пропонуємо Google Drive напряму (рекомендовано), інакше теку.
-        _path.Text = !string.IsNullOrEmpty(local.RepoPath) ? local.RepoPath
-            : StorageLocation.HasClient ? GoogleDriveStorage.Scheme + StorageLocation.DefaultDriveFolder
-            : Ui.DefaultRepoPath();
-        var browse = Ui.Secondary("Огляд…");
+        _signIn.Click += async (_, _) => await DriveSignInAsync();
+        _drivePart.Controls.Add(Ui.Row(_signIn, _account));
+        _drivePart.Controls.Add(Ui.Hint("Вхід відбувається в браузері. Сховок не бачить вашого пароля Google та інших файлів на Диску — лише ті, які створив сам."));
+        _drivePart.Controls.Add(new Expander("Інша назва теки", Ui.Row(Ui.Inline("Тека на Диску:"), _driveName)));
+        var browse = Ui.Secondary("Обрати…");
         browse.Click += (_, _) =>
         {
-            using var d = new FolderBrowserDialog { Description = "Тека сховища", UseDescriptionForTitle = true, SelectedPath = Directory.Exists(_path.Text) ? _path.Text : "" };
-            if (d.ShowDialog(this) == DialogResult.OK) _path.Text = d.SelectedPath;
+            using var d = new FolderBrowserDialog { Description = "Тека для копій", UseDescriptionForTitle = true, SelectedPath = Directory.Exists(_folder.Text) ? _folder.Text : "" };
+            if (d.ShowDialog(this) == DialogResult.OK) _folder.Text = d.SelectedPath;
         };
-        var signedIn = StorageLocation.LoadToken() is not null;
-        var drive = Ui.Secondary(signedIn ? "Увійти іншим акаунтом Google…" : "Увійти через Google…");
-        drive.Click += async (_, _) => { await DriveSignInAsync(); drive.Text = StorageLocation.LoadToken() is null ? "Увійти через Google…" : "Увійти іншим акаунтом Google…"; };
-        pathRow.Controls.Add(_path);
-        pathRow.Controls.Add(drive);
-        pathRow.Controls.Add(browse);
-        col.Controls.Add(pathRow);
-        col.Controls.Add(_account);
-        col.Controls.Add(Ui.Text("Рекомендовано: Google Drive напряму (gdrive://…) — через API, без Google Drive для ПК: кожен файл після завантаження " +
-                                 "звіряється з MD5, який порахував Google, а бекап завершено — значить, усе вже в хмарі. Сховок бачить лише файли, створені ним самим, " +
-                                 "і не бачить вашого пароля Google — вхід відбувається в браузері. " +
-                                 "«Огляд…» — звичайна тека (зовнішній диск, мережева тека, тека Google Drive для ПК).", color: Ui.Muted));
-        ShowAccount();
+        _folderPart.Controls.Add(Ui.Row(_folder, browse));
 
-        col.Controls.Add(Ui.Text("Пароль (не коротший за 12 символів; краще фраза з кількох слів):", style: FontStyle.Bold));
-        col.Controls.Add(_pass1);
-        col.Controls.Add(_pass2Label);
-        col.Controls.Add(_pass2);
-        col.Controls.Add(_useRecovery);
-        col.Controls.Add(_remember);
-        col.Controls.Add(_status);
-        col.Controls.Add(_ok);
+        var col = Ui.Column();
+        col.Controls.AddRange(
+        [
+            Ui.Header("Вітаємо у Сховку", "Сховок робить зашифровані копії ваших файлів. Без вашого пароля їх не прочитає ніхто."),
+            Step("1. Що робимо?"), Group(_create, _connect),
+            Step("2. Де зберігати копії?"), Group(_toDrive, _drivePart, _toFolder, _folderPart),
+            _passTitle, _pass, _useRecovery, _remember, _status, _ok,
+        ]);
         Controls.Add(col);
         AcceptButton = _ok;
 
         _create.CheckedChanged += (_, _) => UpdateMode();
+        _toDrive.CheckedChanged += (_, _) => UpdateMode();
         _useRecovery.CheckedChanged += (_, _) => UpdateMode();
         _ok.Click += async (_, _) => await GoAsync();
-        if (!string.IsNullOrEmpty(local.RepoPath)) _connect.Checked = true;
+        ShowAccount();
         UpdateMode();
     }
 
+    /// <summary>Місце сховища з вибору у вікні.</summary>
+    private string Location_ => _toDrive.Checked
+        ? GoogleDriveStorage.Scheme + (_driveName.Text.Trim() is { Length: > 0 } n ? n : StorageLocation.DefaultDriveFolder)
+        : _folder.Text.Trim();
+
     private void UpdateMode()
     {
-        bool create = _create.Checked;
-        _pass2.Visible = _pass2Label.Visible = create;
+        bool create = _create.Checked, code = !create && _useRecovery.Checked;
+        SuspendLayout();
+        _drivePart.Visible = _toDrive.Checked;
+        _folderPart.Visible = !_toDrive.Checked;
         _useRecovery.Visible = !create;
-        _pass1.UseSystemPasswordChar = create || !_useRecovery.Checked;
-        _pass1.Width = !create && _useRecovery.Checked ? 640 : 360;
-        _ok.Text = create ? "Створити сховище" : "Підключити";
+        _pass.Confirm = create;
+        _pass.RecoveryCode = code;
+        _passTitle.Text = create ? "3. Придумайте пароль" : code ? "3. Ключ відновлення" : "3. Пароль від ваших копій";
+        _ok.Text = create ? "Почати" : "Під'єднатися";
+        ResumeLayout(true);
     }
 
     private void ShowAccount()
     {
         var signedIn = StorageLocation.LoadToken() is not null;
         _account.Visible = signedIn;
-        _account.Text = "✓ Вхід у Google виконано" + (StorageLocation.Account is { } a ? ": " + a : "") + ".";
+        _account.Text = "Вхід виконано" + (StorageLocation.Account is { } a ? ": " + a : "");
+        _signIn.Text = signedIn ? "Увійти іншим акаунтом…" : "Увійти через Google…";
     }
 
     /// <summary>
-    /// Вхід у Google: браузер → дозвіл → місце сховища стає «gdrive://Skhovok». Клієнт Google вшито в програму;
-    /// файл client_secret….json питаємо лише у збірці без нього (зібраній з вихідних кодів без локального клієнта).
+    /// Вхід у Google: браузер → дозвіл. Клієнт Google вшито в програму; файл client_secret….json питаємо
+    /// лише у збірці без нього (зібраній з вихідних кодів без локального клієнта).
     /// </summary>
     private async Task DriveSignInAsync()
     {
@@ -188,28 +250,27 @@ internal sealed class SetupForm : Form
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 StorageLocation.ImportClient(d.FileName);
             }
-            _ok.Enabled = false;
-            _status.Text = "У браузері відкрито вхід у Google — увійдіть і дозвольте доступ (до 5 хвилин)…";
+            _ok.Enabled = _signIn.Enabled = false;
+            _status.Text = "У браузері відкрито вхід у Google. Увійдіть і дозвольте доступ (чекаю до 5 хвилин)…";
             await this.OffUi(StorageLocation.SignIn);
-            _path.Text = GoogleDriveStorage.Scheme + StorageLocation.DefaultDriveFolder;
             ShowAccount();
-            _status.Text = "Сховище буде в «Мій диск/" + StorageLocation.DefaultDriveFolder + "».";
+            _status.Text = "";
         }
         catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException)
         {
             _status.Text = "";
             Ui.Error(this, ex.Message);
         }
-        finally { _ok.Enabled = true; }
+        finally { _ok.Enabled = _signIn.Enabled = true; }
     }
 
     private async Task GoAsync()
     {
-        var path = _path.Text.Trim();
-        var secret = _pass1.Text;
-        bool create = _create.Checked, recovery = _useRecovery.Checked, remember = _remember.Checked;
-        if (path.Length == 0) { Ui.Error(this, "Вкажіть теку сховища."); return; }
-        if (create && secret != _pass2.Text) { Ui.Error(this, "Паролі не збігаються."); return; }
+        var path = Location_;
+        bool create = _create.Checked, recovery = !create && _useRecovery.Checked, remember = _remember.Checked;
+        if (path.Length == 0) { Ui.Note(this, "Оберіть теку", "Вкажіть теку, де лежатимуть копії."); return; }
+        if (_pass.Problem is { } why) { Ui.Note(this, recovery ? "Потрібен ключ" : "Потрібен пароль", why); _pass.Focus(); return; }
+        var secret = _pass.Value;
         if (StorageLocation.IsDrive(path) && StorageLocation.LoadToken() is null)
         {
             await DriveSignInAsync(); // сховище в Google Drive, а входу ще не було — спершу вхід, далі як звичайно
@@ -217,7 +278,7 @@ internal sealed class SetupForm : Form
         }
 
         _ok.Enabled = false;
-        _status.Text = create ? "Створюю сховище (Argon2id, ~1 с)…" : "Перевіряю пароль…";
+        _status.Text = create ? "Готую місце для копій…" : "Перевіряю…";
         try
         {
             if (create)
@@ -229,11 +290,12 @@ internal sealed class SetupForm : Form
             else
             {
                 var storage = await this.OffUi(() => StorageLocation.Open(path));
-                if (!Repository.IsRepository(storage)) throw new FileNotFoundException("У цій теці немає сховища (немає файлу skhovok.config).");
+                if (!Repository.IsRepository(storage))
+                    throw new FileNotFoundException("Тут немає копій Сховку. Перевірте, чи та сама тека і чи той самий акаунт Google.");
                 var repo = await this.OffUi(() => recovery ? Repository.OpenWithRecoveryCode(storage, secret) : Repository.OpenWithPassword(storage, secret));
                 Result = Session.Start(_local, repo, remember);
                 if (recovery)
-                    MessageBox.Show(this, "Ви увійшли ключем відновлення. Задайте новий пароль: «Налаштування» → «Змінити пароль».", "Сховок", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    Ui.Note(this, "Ви увійшли ключем відновлення", "Тепер задайте новий пароль: «Налаштування» → «Змінити пароль…».");
             }
             DialogResult = DialogResult.OK;
             Close();
@@ -254,6 +316,7 @@ internal sealed class RecoveryCodeForm : Form
     {
         Text = "Ключ відновлення — запишіть його";
         Icon = AppIcon.Get();
+        BackColor = Theme.Colors.Back;
         StartPosition = FormStartPosition.CenterParent;
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
@@ -262,29 +325,28 @@ internal sealed class RecoveryCodeForm : Form
         ControlBox = false;
 
         var col = Ui.Column();
-        col.Controls.Add(Ui.Text("Ключ відновлення", 14f, FontStyle.Bold, Ui.Accent));
-        col.Controls.Add(Ui.Text("Якщо забудете пароль, відкрити сховище можна ЛИШЕ цим ключем. Його не зберігає ні програма, ні Google. " +
-                                 "Перепишіть на папір або роздрукуйте і покладіть окремо від комп'ютера.", color: Ui.Bad));
+        col.Controls.Add(Ui.Header("Запишіть ключ відновлення", null));
+        col.Controls.Add(Ui.Text("Якщо забудете пароль, відкрити копії можна буде лише цим ключем. Його не зберігає ні програма, ні Google, і вдруге він не покажеться.", 10.5f, color: Ui.Warn));
+        col.Controls.Add(Ui.Text("Перепишіть на папір або надрукуйте і покладіть окремо від комп'ютера."));
         var groups = code.Split('-');
         var lines = string.Join(Environment.NewLine, Enumerable.Range(0, 4).Select(i => string.Join("-", groups.Skip(i * 4).Take(4))));
+        var font = new Font("Consolas", 18f, FontStyle.Bold);
+        var size = TextRenderer.MeasureText(lines, font);
         var box = new TextBox
         {
-            Text = lines, Multiline = true, ReadOnly = true, Font = new Font("Consolas", 18f, FontStyle.Bold),
-            Width = 560, Height = 150, BackColor = Ui.AccentSoft, BorderStyle = BorderStyle.FixedSingle, TabStop = false,
+            Text = lines, Multiline = true, ReadOnly = true, Font = font, TextAlign = HorizontalAlignment.Center,
+            Width = Math.Max(Ui.Px(560), size.Width + Ui.Px(30)), Height = size.Height + Ui.Px(14), BackColor = Ui.AccentSoft, ForeColor = Ui.Fore,
+            BorderStyle = BorderStyle.FixedSingle, TabStop = false, AccessibleName = "Ключ відновлення", Margin = new Padding(0, Ui.Px(8), 0, Ui.Px(8)),
         };
         col.Controls.Add(box);
-        col.Controls.Add(Ui.Text("Сховище: " + repoPath, color: Ui.Muted));
 
-        var row = Ui.Row();
         var copy = Ui.Secondary("Копіювати");
         copy.Click += (_, _) => Clipboard.SetText(code);
         var print = Ui.Secondary("Друкувати…");
         print.Click += (_, _) => Print(lines, repoPath);
-        row.Controls.Add(copy);
-        row.Controls.Add(print);
-        col.Controls.Add(row);
+        col.Controls.Add(Ui.Row(print, copy));
 
-        var confirm = new CheckBox { Text = "Я записав(ла) ключ відновлення і зберігатиму його окремо", AutoSize = true };
+        var confirm = Ui.Check("Ключ записано, зберігатиму його окремо від комп'ютера");
         var done = Ui.Primary("Готово");
         done.Enabled = false;
         confirm.CheckedChanged += (_, _) => done.Enabled = confirm.Checked;

@@ -52,6 +52,7 @@ static class Program
             return HashCommand.Run(args[1..]);
 
         ApplicationConfiguration.Initialize();
+        Theme.Apply((LocalState.LoadSettings() ?? new()).Appearance.Theme); // до першого вікна
         if (args.Length > 0 && args[0] == "hash")
         {
             // Окреме вікно перевірки хешу: сховище і ключ не потрібні.
@@ -82,7 +83,10 @@ static class Program
             session = setup.Result;
         }
         using (session)
-            Application.Run(new MainForm(session));
+        {
+            if (session.Settings.Appearance.Theme != Theme.Mode) Theme.Apply(session.Settings.Appearance.Theme); // щойно під'єднано сховище зі своїми налаштуваннями
+            Application.Run(new Shell(session));
+        }
         return 0;
     }
 

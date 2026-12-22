@@ -5,6 +5,8 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>
+    <!-- Вікна пишуться кодом, без дизайнера: його серіалізація властивостей не потрібна -->
+    <NoWarn>$(NoWarn);WFO1000</NoWarn>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Skhovok</AssemblyName>
     <RootNamespace>Skhovok.App</RootNamespace>
