@@ -56,7 +56,11 @@ public sealed class UpdateChannel(Uri manifest, Uri signature, Func<Version, str
         return new(new Uri(b, "manifest.json"), new Uri(b, "manifest.sig"), (_, sha) => new Uri(b, sha + ".bin"), _ => b);
     }
 
-    public static readonly UpdateChannel Default = GitHub("Tertipliatsky", "skhovok");
+    /// <summary>
+    /// ⚠️ До 0.6.1 включно вшито стару адресу Tertipliatsky/skhovok (репозиторій переїхав 23.12.2026). Ті програми
+    /// доходять сюди перенаправленням GitHub, тому НЕ створювати там новий репозиторій skhovok — воно зникне.
+    /// </summary>
+    public static readonly UpdateChannel Default = GitHub("RiasJ1Dar", "skhovok");
 }
 
 /// <summary>

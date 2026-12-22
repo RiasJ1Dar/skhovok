@@ -24,5 +24,5 @@ internal static class AppInfo
     public const string Site = "https://tertipliatsky.github.io/skhovok-site/";
 
     /// <summary>Вихідний код — GPL вимагає вказати, де його взяти.</summary>
-    public const string Source = "https://github.com/Tertipliatsky/skhovok";
+    public const string Source = "https://github.com/RiasJ1Dar/skhovok";
 }
