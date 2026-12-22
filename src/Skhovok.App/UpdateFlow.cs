@@ -106,8 +106,30 @@ internal static class UpdateFlow
         finally { UpdateLock.ReleaseMutex(); }
     }
 
+    /// <summary>
+    /// Завантажити в пам'ять усі збірки програми ДО підміни exe. Програма — один файл, і .NET читає збірки з нього
+    /// за шляхом, коли вони вперше знадобляться. Після підміни за цим шляхом уже інший exe — і перше ж звернення до
+    /// ще не завантаженої збірки падало з FileNotFoundException (0.6.0–0.6.2: System.Diagnostics.Process під час
+    /// пробного запуску — оновлення лягало на диск, а людина бачила «не вдалося»).
+    /// </summary>
+    internal static int PreloadAssemblies()
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var queue = new Queue<System.Reflection.Assembly>(AppDomain.CurrentDomain.GetAssemblies());
+        while (queue.Count > 0)
+            foreach (var name in queue.Dequeue().GetReferencedAssemblies())
+            {
+                if (name.Name is null || !seen.Add(name.Name)) continue;
+                try { queue.Enqueue(System.Reflection.Assembly.Load(name)); }
+                // Посилання, якого немає в збірці програми (обрізане або необов'язкове), — ним ніхто й не скористається.
+                catch (Exception ex) when (ex is FileNotFoundException or FileLoadException or BadImageFormatException) { }
+            }
+        return seen.Count;
+    }
+
     static void SwapHere(UpdateOffer offer, IEnumerable<string> args)
     {
+        PreloadAssemblies();
         var swapped = UpdateSwap.Apply(FilesDir(StageDir(offer.Version)), InstallDir, offer.ToFetch);
         // Список .old — ДО запуску: нова версія прибирає їх одразу, як стара завершиться.
         Directory.CreateDirectory(UpdatesDir);
@@ -130,7 +152,7 @@ internal static class UpdateFlow
                 if (DateTime.UtcNow > deadline) { problem = "нова версія за хвилину не підтвердила запуск"; break; }
             }
         }
-        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        catch (Exception ex) // будь-який збій після підміни — привід повернути старі файли, а не лишити півоновлення
         {
             problem = "нова версія не запускається: " + ex.Message;
         }
@@ -149,7 +171,7 @@ internal static class UpdateFlow
     }
 
     // Коди процесу з правами адміністратора (update --apply-elevated).
-    const int ElevatedOk = 0, ElevatedFailed = 2, ElevatedBadSignature = 3, ElevatedNotNewer = 4, ElevatedRolledBack = 5;
+    const int ElevatedOk = 0, ElevatedFailed = 2, ElevatedBadSignature = 3, ElevatedNotNewer = 4, ElevatedRolledBack = 5, ElevatedBroken = 6;
 
     static void SwapElevated(UpdateOffer offer, IEnumerable<string> args)
     {
@@ -177,7 +199,11 @@ internal static class UpdateFlow
                 ElevatedBadSignature => $"Оновлення до {v} відхилено: підпис не збігся з ключем Сховка. Нічого не змінено.",
                 ElevatedNotNewer => $"Оновлення до {v} відхилено: версія не новіша за встановлену. Нічого не змінено.",
                 ElevatedRolledBack => $"Оновлення до {v} не вдалося — нова версія не запустилась, повернуто {Current.ToString(3)}. Подробиці — у журналі.",
-                _ => $"Оновлення до {v} не вдалося (код {code}); старі файли на місці. Подробиці — у журналі.",
+                ElevatedFailed => $"Оновлення до {v} не вдалося; лишилась версія {Current.ToString(3)}. Подробиці — у журналі.",
+                ElevatedBroken => $"Оновлення до {v} обірвалось, і повернути старі файли не вдалося. Встановіть Сховок інсталятором з {offer.Page} — " +
+                                  "налаштування й копії це не зачепить.",
+                _ => $"Оновлення до {v} не завершилось (код {code}). Закрийте і знову відкрийте Сховок: версію видно в заголовку вікна. " +
+                     "Подробиці — у журналі.",
             });
         var start = new ProcessStartInfo(ExePath) { UseShellExecute = false, WorkingDirectory = InstallDir };
         foreach (var a in args) start.ArgumentList.Add(a);
@@ -208,6 +234,7 @@ internal static class UpdateFlow
                 Log.Write($"Оновлення (адміністратор): {m.Version} не новіша за {Current.ToString(3)} — нічого не змінено.");
                 return ElevatedNotNewer;
             }
+            PreloadAssemblies();
             var swapped = UpdateSwap.Apply(FilesDir(stageDir), InstallDir, Updater.Differing(m, InstallDir));
             if (SelfCheck(m.ParsedVersion) is { } problem)
             {
@@ -215,15 +242,25 @@ internal static class UpdateFlow
                 Log.Write($"Оновлення до {m.Version} відкочено: {problem}.");
                 return ElevatedRolledBack;
             }
-            // .old зайнятий процесом, що попросив оновлення (він ще працює зі старого образу), — прибрати при перезавантаженні.
-            foreach (var busy in UpdateSwap.CleanupOld(UpdateSwap.OldFiles(swapped)))
-                if (!MoveFileEx(busy, null, MoveFileDelayUntilReboot))
-                    Log.Write($"Не вдалося призначити видалення {busy} після перезавантаження (код {Marshal.GetLastWin32Error()}).");
-            FixUninstallEntry(Registry.LocalMachine, m.ParsedVersion);
+            // Нова версія вже на місці і працює: збій прибирання — у журнал, а не «оновлення не вдалося».
+            try
+            {
+                // .old зайнятий процесом, що попросив оновлення (він ще працює зі старого образу), — прибрати при перезавантаженні.
+                foreach (var busy in UpdateSwap.CleanupOld(UpdateSwap.OldFiles(swapped)))
+                    if (!MoveFileEx(busy, null, MoveFileDelayUntilReboot))
+                        Log.Write($"Не вдалося призначити видалення {busy} після перезавантаження (код {Marshal.GetLastWin32Error()}).");
+                FixUninstallEntry(Registry.LocalMachine, m.ParsedVersion);
+            }
+            catch (Exception ex) { Log.Write("Оновлення (адміністратор): прибирання — " + ex); }
             Log.Write($"Оновлення (адміністратор): {Current.ToString(3)} → {m.Version}, файлів {swapped.Count}; нова версія пройшла пробний запуск.");
             return ElevatedOk;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or AggregateException)
+        catch (AggregateException ex) // UpdateSwap.Rollback: старі файли повернуто не всі
+        {
+            Log.Write("Оновлення (адміністратор): " + ex);
+            return ElevatedBroken;
+        }
+        catch (Exception ex) // до підміни або з уже поверненими файлами: Apply сам відкочує своє
         {
             Log.Write("Оновлення (адміністратор): " + ex);
             return ElevatedFailed;
@@ -248,7 +285,7 @@ internal static class UpdateFlow
             var said = output.GetAwaiter().GetResult().Trim();
             return Updater.ParseVersion(said) == expected ? null : $"нова версія назвалась «{said}» замість {expected.ToString(3)}";
         }
-        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        catch (Exception ex) // зокрема FileNotFoundException від .NET: пробний запуск не вдався — отже, відкат
         {
             return "нова версія не запускається: " + ex.Message;
         }

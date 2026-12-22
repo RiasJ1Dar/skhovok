@@ -93,6 +93,8 @@ if ($NoOta) {
     # з вшитим, і тоді оновлення мовчки відкидалось би в кожного (так було в TwitchDropFarm два тижні).
     & (Join-Path $root 'publish\Skhovok.exe') update --verify $flat $version | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Канал оновлень не проходить перевірку програмою (код $LASTEXITCODE) — реліз не публікувати." }
+    Write-Host '== Самооновлення наскрізь'
+    & (Join-Path $PSScriptRoot 'test-update.ps1') -Ota $flat
 }
 
 $h = (Get-FileHash $setup -Algorithm SHA256).Hash
