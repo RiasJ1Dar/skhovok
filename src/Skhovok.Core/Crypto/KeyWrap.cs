@@ -53,6 +53,10 @@ public static class RecoveryCode
     private const string Alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     public const int Bytes = 40;
 
+    // Ключ переписують з паперу, часто з українською розкладкою: кирилична «А» на вигляд та сама, а символ інший.
+    private const string LookAlike = "АВСЕНКМРТХУЗОІ";
+    private const string LookAlikeAs = "ABCEHKMPTXY301";
+
     public static (string Code, byte[] Key) Create()
     {
         var raw = Primitives.Random(Bytes);
@@ -64,8 +68,9 @@ public static class RecoveryCode
         var clean = new StringBuilder();
         foreach (var ch in code.ToUpperInvariant())
         {
-            if (ch is '-' or ' ' or '\t' or '\r' or '\n') continue;
-            var c = ch switch { 'O' => '0', 'I' or 'L' => '1', _ => ch };
+            if (char.IsWhiteSpace(ch) || char.GetUnicodeCategory(ch) == System.Globalization.UnicodeCategory.DashPunctuation) continue;
+            var twin = LookAlike.IndexOf(ch);
+            var c = twin >= 0 ? LookAlikeAs[twin] : ch switch { 'O' => '0', 'I' or 'L' => '1', _ => ch };
             if (Alphabet.IndexOf(c) < 0) throw new FormatException($"Недопустимий символ у ключі відновлення: «{ch}».");
             clean.Append(c);
         }

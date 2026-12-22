@@ -339,6 +339,20 @@ public static class CryptoChecks
         Assert.True(RecoveryCode.Parse(code.ToLowerInvariant().Replace("-", " ")).AsSpan().SequenceEqual(key), "малі літери і пробіли");
         var withO = code.Replace('0', 'O');
         Assert.True(RecoveryCode.Parse(withO).AsSpan().SequenceEqual(key), "O замість 0 приймається");
+        // Набрано українською розкладкою: літери-двійники, довге тире з Word, перенесення рядків.
+        var cyrillic = string.Concat(code.Select(ch => "ABCEHKMPTXY301".IndexOf(ch) is >= 0 and var i ? "АВСЕНКМРТХУЗОІ"[i] : ch));
+        Assert.True(RecoveryCode.Parse(cyrillic).AsSpan().SequenceEqual(key), "кириличні літери-двійники приймаються");
+        Assert.True(RecoveryCode.Parse(cyrillic.ToLowerInvariant().Replace("-", " — ") + "\r\n").AsSpan().SequenceEqual(key), "малі кириличні й тире");
+        // Кожен виданий ключ читається назад, а одна хибна літера дає інший ключ, а не той самий.
+        for (int n = 0; n < 500; n++)
+        {
+            var (c, k) = RecoveryCode.Create();
+            Assert.True(RecoveryCode.Parse(c).AsSpan().SequenceEqual(k), "розбір ключа " + n);
+            var at = n % c.Length;
+            if (c[at] == '-') continue;
+            var typo = c[..at] + (c[at] == '7' ? '8' : '7') + c[(at + 1)..];
+            Assert.True(!RecoveryCode.Parse(typo).AsSpan().SequenceEqual(k), "хибна літера на місці " + at);
+        }
         Assert.Throws<FormatException>(() => RecoveryCode.Parse(code[..^1]), "закороткий");
         Assert.Throws<FormatException>(() => RecoveryCode.Parse(code[..^1] + "U"), "недопустимий символ");
     }

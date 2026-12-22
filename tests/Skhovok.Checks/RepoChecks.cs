@@ -35,6 +35,7 @@ public static class RepoChecks
         yield return ("Політика версій: які знімки лишаються", RetentionSelection);
         yield return ("Чистка: видаляє старе, решта відновлюється", PruneKeepsData);
         yield return ("Зміна пароля: старий не підходить, новий підходить, дані цілі", ChangePassword);
+        yield return ("Забутий пароль: вхід ключем, відновлення байт у байт, новий пароль без старого, ключ діє й далі", ForgottenPassword);
         yield return ("У сховищі немає відкритих імен файлів і вмісту", NoPlaintextLeaks);
     }
 
@@ -113,6 +114,30 @@ public static class RepoChecks
             Assert.Throws<ArgumentException>(() => Repository.Create(new FolderStorage(Path.Combine(sb.Root, "x")), "короткий", FastArgon), "закороткий пароль");
             Assert.True(File.Exists(Path.Combine(sb.Store, "ВІДНОВЛЕННЯ.txt")), "інструкція відновлення поруч");
         }
+    }
+
+    static void ForgottenPassword()
+    {
+        using var sb = new Sandbox();
+        MakeTree(sb);
+        string code, snap;
+        using (var repo = sb.NewRepo(out code)) snap = Backup(repo, sb.Source()).Name;
+
+        // «Новий ПК»: лише тека сховища і ключ з паперу.
+        var st = new FolderStorage(sb.Store);
+        const string fresh = "новий пароль після відновлення";
+        using (var repo = Repository.OpenWithRecoveryCode(st, code.ToLowerInvariant().Replace('-', ' ')))
+        {
+            Assert.True(new RestoreEngine(repo, new BackupProgress()).Run(Snapshot.Load(repo, snap), sb.Out).Ok, "відновлення за ключем");
+            AssertTreesEqual(sb.Data, Path.Combine(sb.Out, "Тест джерело"));
+            repo.ChangePassword(fresh);
+        }
+        Assert.Throws<WrongPasswordException>(() => Repository.OpenWithPassword(st, Password), "забутий пароль більше не діє");
+        using (var repo = Repository.OpenWithPassword(st, fresh)) Snapshot.Load(repo, snap);
+        // Паперовий ключ після зміни пароля той самий — інакше надрукований аркуш мовчки став би непотрібним.
+        using (var repo = Repository.OpenWithRecoveryCode(st, code)) Snapshot.Load(repo, snap);
+        var typo = (code[0] == '7' ? '8' : '7') + code[1..];
+        Assert.Throws<WrongPasswordException>(() => Repository.OpenWithRecoveryCode(st, typo), "ключ з однією хибною літерою");
     }
 
     static void RoundTrip()
