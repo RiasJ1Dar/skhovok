@@ -25,6 +25,9 @@ internal sealed partial class MainForm : Form
     /// <summary>Не null — вікно закрилося лише для того, щоб відкритися в іншій темі.</summary>
     internal View? Reopen { get; private set; }
 
+    /// <summary>Просить <see cref="Shell"/> замінити це вікно новим із тим самим виглядом (<see cref="Reopen"/>).</summary>
+    internal event Action? Reopening;
+
     // нижня панель прогресу
     private readonly Bar _bar = new() { Dock = DockStyle.Top, Margin = new Padding(0, Ui.Px(4), 0, Ui.Px(4)), Visible = false };
     private readonly Label _phase = Ui.Text("Готовий до роботи", 9.75f, FontStyle.Bold);
@@ -212,7 +215,7 @@ internal sealed partial class MainForm : Form
         if (_s.Settings.Appearance.Theme != mode) _s.UpdateSettings(s => s.Appearance.Theme = mode);
         Theme.Apply(mode);
         Reopen = new View(Page, WindowState == FormWindowState.Normal ? Bounds : RestoreBounds, WindowState == FormWindowState.Maximized, _offer);
-        Close();
+        Reopening?.Invoke();
     }
 
     /// <summary>Сторінка з прокруткою: заголовок і картки одна під одною.</summary>
@@ -433,16 +436,20 @@ internal sealed partial class MainForm : Form
 internal sealed class Shell : ApplicationContext
 {
     private readonly Session _s;
-    public Shell(Session s, MainForm.View? view = null) { _s = s; MainForm = new MainForm(s, view); MainForm.Show(); }
+    public Shell(Session s, MainForm.View? view = null) { _s = s; Open(view); }
 
-    protected override void OnMainFormClosed(object? sender, EventArgs e)
+    /// <summary>
+    /// Старе вікно закривається лише після того, як нове намальоване на його місці: побудова триває відчутний час,
+    /// і без цього програма на мить зникала з екрана, ніби впала.
+    /// </summary>
+    private void Open(MainForm.View? view)
     {
-        if (sender is MainForm { Reopen: { } view })
-        {
-            var next = new MainForm(_s, view);
-            MainForm = next;
-            next.Show();
-        }
-        else base.OnMainFormClosed(sender, e);
+        var old = MainForm;
+        var next = new MainForm(_s, view);
+        next.Reopening += () => Open(next.Reopen);
+        MainForm = next; // до закриття старого: інакше його закриття завершило б програму
+        next.Show();
+        next.Update();
+        old?.Close();
     }
 }

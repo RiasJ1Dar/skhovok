@@ -64,6 +64,20 @@ internal class Btn : Button
         Cursor = Cursors.Hand;
     }
 
+    protected override AccessibleObject CreateAccessibilityInstance() => new BtnAccessibleObject(this);
+
+    /// <summary>
+    /// Екранний диктор чекає, доки натискання «завершиться», а кнопка, що відкриває вікно, завершується лише разом із ним.
+    /// Тому натискання від засобів доступності ставиться в чергу, а диктор одразу отримує відповідь.
+    /// </summary>
+    private sealed class BtnAccessibleObject(Btn owner) : ButtonBaseAccessibleObject(owner)
+    {
+        public override void DoDefaultAction()
+        {
+            if (owner.IsHandleCreated && owner.Enabled) owner.BeginInvoke(owner.PerformClick);
+        }
+    }
+
     private int GlyphWidth => _glyph is null ? 0 : (int)(Font.Height * 1.05f) + Ui.Px(6);
     private int PadX => _kind == BtnKind.Link ? Ui.Px(6) : Ui.Px(16);
 

@@ -163,6 +163,6 @@ internal sealed class SearchForm : Form
         rows.Reverse();
         foreach (var r in rows.Take(MaxRows)) _list.Items.Add(r);
         _list.EndUpdate();
-        _count.Text = found == 0 ? "нічого не знайдено" : found > MaxRows ? $"знайдено {found:N0}, показано {MaxRows:N0} — уточніть запит" : $"знайдено {found:N0} у {_snaps.Count} копіях";
+        _count.Text = found == 0 ? "нічого не знайдено" : found > MaxRows ? $"знайдено {found:N0}, показано {MaxRows:N0} — уточніть запит" : $"знайдено: {found:N0} (переглянуто копій: {_snaps.Count})";
     }
 }

@@ -737,7 +737,13 @@ internal sealed partial class MainForm
         try { names = Snapshot.List(_s.Repo); }
         catch (IOException ex) { Ui.Error(this, "Сховище недоступне: " + ex.Message); return; }
         var i = names.IndexOf(name);
-        if (i <= 0) { Ui.Note(this, "Порівняти нема з чим", "Це найстаріша копія. Оберіть новішу."); return; }
+        if (i <= 0)
+        {
+            Ui.Note(this, "Порівняти нема з чим", names.Count < 2
+                ? "Поки що є лише одна копія. Порівняти можна буде після наступного бекапу."
+                : "Це найстаріша копія. Оберіть новішу.");
+            return;
+        }
         await ShowDiff(names[i - 1], name);
     }
 

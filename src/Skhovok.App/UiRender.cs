@@ -73,7 +73,15 @@ internal static class UiRender
             Directory.CreateDirectory(to);
             void Shot(string name) => steps.Enqueue(() => Snap(Main(), Path.Combine(to, name + ".png")));
 
-            steps.Enqueue(() => { if (Theme.Mode != mode) Main().SwitchTheme(mode); });
+            steps.Enqueue(() =>
+            {
+                if (Theme.Mode == mode) return;
+                var old = Main();
+                var visible = false;
+                old.FormClosed += (_, _) => visible = Main() != old && Main().Visible;
+                old.SwitchTheme(mode);
+                Assert(visible && old.IsDisposed, "під час зміни теми вікно зникало з екрана: " + mode);
+            });
             Wait(2);
             steps.Enqueue(() =>
             {
