@@ -7,7 +7,7 @@ using Skhovok.Core.Storage;
 
 namespace Skhovok.App;
 
-internal enum PageId { Home, Files, Restore, Settings, Hash, Log, About }
+internal enum PageId { Home, Files, Restore, Receive, Settings, Hash, Log, About }
 
 /// <summary>Каркас головного вікна: бічне меню, сторінки, смуга прогресу і «Головна».</summary>
 internal sealed partial class MainForm : Form
@@ -47,6 +47,7 @@ internal sealed partial class MainForm : Form
     private readonly Btn _goSchedule = Ui.Primary("Налаштувати автоматичний бекап");
     private readonly Btn _goFiles = Ui.Primary("Обрати теки й файли");
     private readonly Btn _goLog = Ui.Secondary("Показати журнал");
+    private readonly Btn _goReceive = Ui.Primary("Подивитися");
     private readonly Btn _guardDiff = Ui.Primary("Переглянути зміни…");
     private readonly Btn _guardOk = Ui.Secondary("Це мої зміни — усе гаразд");
 
@@ -91,6 +92,7 @@ internal sealed partial class MainForm : Form
         _pages[PageId.Home] = BuildHome();
         _pages[PageId.Files] = BuildSources();
         _pages[PageId.Restore] = BuildVersions();
+        _pages[PageId.Receive] = BuildReceive();
         _pages[PageId.Settings] = BuildSettings();
         _pages[PageId.Hash] = new HashPanel(_s);
         _pages[PageId.Log] = BuildLog();
@@ -126,6 +128,7 @@ internal sealed partial class MainForm : Form
             try
             {
                 if (!Isolated && Scheduler.Repair(_s.Settings.Schedule) is { } done) Log.Write(done);
+                if (Scheduler.SyncReceive(_s.Settings.Receive) is { } got) Log.Write(got);
             }
             catch (InvalidOperationException ex) { Log.Write("Не вдалося оновити задачу розкладу: " + ex.Message); }
             if (_s.Settings.AutoDiscover.Enabled) DiscoverSources(manual: false);
@@ -173,6 +176,7 @@ internal sealed partial class MainForm : Form
         Add(PageId.Home, "Головна", Glyph.Home);
         Add(PageId.Files, "Мої файли", Glyph.Folder);
         Add(PageId.Restore, "Відновити", Glyph.Restore);
+        Add(PageId.Receive, "З іншого ПК", Glyph.Pc);
         Add(PageId.Settings, "Налаштування", Glyph.Settings);
         side.Controls.Add(new Label { Text = "Інструменти", AutoSize = true, Font = new Font("Segoe UI", 8.75f), ForeColor = Theme.Colors.Muted, Margin = new Padding(Ui.Px(14), Ui.Px(20), 0, Ui.Px(6)) });
         Add(PageId.Hash, "Перевірка файлу", Glyph.Hash);
@@ -194,13 +198,14 @@ internal sealed partial class MainForm : Form
         show.BringToFront();
         foreach (var (k, p) in _pages) if (k != id) p.Visible = false;
         foreach (var (k, n) in _nav) n.Selected = k == id;
+        if (id == PageId.Receive) RefreshReceive();
         if (id == PageId.Restore && _snapList.Items.Count == 0 && IsHandleCreated) LoadSnapshots();
     }
 
-    /// <summary>Ctrl+1…7 — сторінки меню по порядку.</summary>
+    /// <summary>Ctrl+1…8 — сторінки меню по порядку.</summary>
     protected override bool ProcessCmdKey(ref Message msg, Keys key)
     {
-        if ((key & Keys.Modifiers) == Keys.Control && (key & Keys.KeyCode) is >= Keys.D1 and <= Keys.D7 and var k)
+        if ((key & Keys.Modifiers) == Keys.Control && (key & Keys.KeyCode) is >= Keys.D1 and <= Keys.D8 and var k)
         {
             Go((PageId)(k - Keys.D1));
             return true;
@@ -280,6 +285,7 @@ internal sealed partial class MainForm : Form
         _goSchedule.Click += (_, _) => Go(PageId.Settings);
         _goFiles.Click += (_, _) => Go(PageId.Files);
         _goLog.Click += (_, _) => Go(PageId.Log);
+        _goReceive.Click += (_, _) => Go(PageId.Receive);
 
         _updateGo.Click += (_, _) => StartUpdate();
         _updateNotes.Click += (_, _) => { if (_offer is not null) OpenUrl(_offer.Page.AbsoluteUri); };
@@ -372,6 +378,12 @@ internal sealed partial class MainForm : Form
             _status.Show(StatusLevel.Bad, "Змінилося підозріло багато файлів",
                 $"Бекап {Human(guard.TimeUtc.ToLocalTime())}: {guard.Summary}.\nТак буває, коли вірус псує файли. Перегляньте зміни. Якщо файли пошкоджено — " +
                 "відновіть їх з попередньої версії. Старі версії до вашої відповіді не видаляються.", _guardDiff, _guardOk);
+        else if (_s.HeldReceives() is [var held, ..])
+            _status.Show(StatusLevel.Warn, "Отримання теки з іншого комп'ютера зупинено",
+                $"«{held.Item.Source}»: {held.State.Hold}. Так буває, коли файли там зіпсував вірус. Файли тут не змінено.", _goReceive);
+        else if (on == 0 && _s.Settings.Receive.Items.Any(i => i.Enabled))
+            _status.Show(StatusLevel.Info, "Цей комп'ютер лише отримує теки з іншого",
+                "Власні файли він не зберігає. Щоб зберігав — оберіть теки в «Моїх файлах».", _goFiles);
         else if (on == 0)
             _status.Show(StatusLevel.Info, "Крок 1 з 3: оберіть, що зберігати", "Додайте теки й файли, які шкода втратити: документи, фото, проєкти.", _goFiles);
         else if (_s.Local.LastRunUtc is { } t && !_s.Local.LastRunOk && skipped == 0 && !cancelled)

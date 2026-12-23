@@ -285,12 +285,15 @@ internal sealed class HashPanel : UserControl
         {
             var found = await this.OffUi<(Snapshot Snap, SnapshotEntry Entry)?>(() =>
             {
-                foreach (var name in Enumerable.Reverse(Snapshot.List(_s.Repo)))
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var snap = Snapshot.Load(_s.Repo, name);
-                    if (FileHasher.FindInSnapshot(snap, path) is { } e) return (snap, e);
-                }
+                // Той самий шлях на іншому ПК — інший файл. Чужі версії — лише якщо у своїх його немає (напр. ПК перейменували).
+                foreach (var mine in new[] { true, false })
+                    foreach (var name in Enumerable.Reverse(Snapshot.List(_s.Repo)))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (Origin.Here.Equals(Origins.Of(_s.Repo, name)) != mine) continue;
+                        var snap = Snapshot.Load(_s.Repo, name);
+                        if (FileHasher.FindInSnapshot(snap, path) is { } e) return (snap, e);
+                    }
                 return null;
             });
             if (found is not { } f)

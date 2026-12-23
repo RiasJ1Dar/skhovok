@@ -42,7 +42,7 @@ public sealed class RestoreEngine(Repository repo, BackupProgress progress)
         int skipped = 0, files = 0;
 
         var dirs = selected.Where(e => e.Type == EntryType.Directory).ToList();
-        foreach (var d in dirs) Directory.CreateDirectory(Target(targetRoot, d.Path));
+        foreach (var d in dirs) Directory.CreateDirectory(FileWriter.Target(targetRoot, d.Path));
 
         var cache = new PackCache(repo, maxPacks: 6);
         // Блоки одного пакета зручно читати поспіль: сортуємо файли за першим пакетом.
@@ -52,7 +52,7 @@ public sealed class RestoreEngine(Repository repo, BackupProgress progress)
 
         Parallel.ForEach(fileEntries, new ParallelOptions { MaxDegreeOfParallelism = threads > 0 ? threads : Math.Min(Environment.ProcessorCount, 4), CancellationToken = ct }, e =>
         {
-            var dest = Target(targetRoot, e.Path);
+            var dest = FileWriter.Target(targetRoot, e.Path);
             progress.CurrentFile = dest;
             try
             {
@@ -62,7 +62,7 @@ public sealed class RestoreEngine(Repository repo, BackupProgress progress)
                     progress.Info($"Пропущено (вже існує): {dest}");
                     return;
                 }
-                RestoreFile(e, dest, cache, ct);
+                FileWriter.Write(repo, e, dest, cache, progress, (tmp, to) => File.Move(tmp, to, overwrite: true), ct);
                 Interlocked.Increment(ref files);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TamperedException or KeyNotFoundException or InvalidDataException)
@@ -77,59 +77,12 @@ public sealed class RestoreEngine(Repository repo, BackupProgress progress)
         // Час зміни тек — наприкінці: запис файлів у теку його змінює.
         foreach (var d in dirs.OrderByDescending(d => d.Path.Length))
         {
-            try { Directory.SetLastWriteTimeUtc(Target(targetRoot, d.Path), d.ModifiedUtc); }
+            try { Directory.SetLastWriteTimeUtc(FileWriter.Target(targetRoot, d.Path), d.ModifiedUtc); }
             catch (IOException ex) { progress.Info($"Не вдалося встановити час теки {d.Path}: {ex.Message}"); }
         }
 
         progress.Phase = errors.IsEmpty ? "Відновлено" : "Відновлено з помилками";
         progress.Info($"Відновлено файлів {files:N0}, пропущено {skipped:N0}, помилок {errors.Count}.");
         return new RestoreResult(files, dirs.Count, progress.BytesDone, skipped, errors.OrderBy(x => x.Path).ToList());
-    }
-
-    private void RestoreFile(SnapshotEntry e, string dest, PackCache cache, CancellationToken ct)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-        var tmp = dest + ".skhovok-tmp";
-        var kupyna = new IncrementalKupyna(512);
-        long written = 0;
-        try
-        {
-            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
-            {
-                foreach (var id in e.Chunks)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var data = repo.ReadChunk(id, cache);
-                    kupyna.Update(data);
-                    fs.Write(data);
-                    written += data.Length;
-                    Interlocked.Add(ref progress.BytesDone, data.Length);
-                }
-            }
-            if (written != e.Size) throw new InvalidDataException($"Відновлено {written} байтів, а у знімку {e.Size}.");
-            var hash = kupyna.Final();
-            if (!hash.AsSpan().SequenceEqual(e.Kupyna512))
-                throw new TamperedException("Купина-512 відновленого файлу не збігається зі збереженою під час бекапу.");
-            File.Move(tmp, dest, overwrite: true);
-        }
-        catch
-        {
-            if (File.Exists(tmp)) File.Delete(tmp);
-            throw;
-        }
-        File.SetCreationTimeUtc(dest, e.CreatedUtc);
-        File.SetLastWriteTimeUtc(dest, e.ModifiedUtc);
-        // Атрибути «лише читання/прихований» — останніми, інакше не встановити час.
-        var keep = e.Attributes & (FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.Archive);
-        if (keep != 0) File.SetAttributes(dest, keep);
-    }
-
-    /// <summary>Шлях у теці призначення. Захист від «../» у пошкодженому чи підробленому знімку.</summary>
-    private static string Target(string root, string relPath)
-    {
-        var full = Path.GetFullPath(Path.Combine(root, relPath.Replace('/', Path.DirectorySeparatorChar)));
-        if (!full.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) && full != root)
-            throw new InvalidDataException("Шлях у знімку виходить за межі теки відновлення: " + relPath);
-        return full;
     }
 }

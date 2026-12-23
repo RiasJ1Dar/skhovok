@@ -30,6 +30,7 @@ public sealed class Snapshot
     public string Host { get; set; } = "";
     public string User { get; set; } = "";
     public string ProgramVersion { get; set; } = "";
+    public Origin Origin => new(Host, User);
     public List<SnapshotSource> Sources { get; set; } = [];
     public List<SnapshotEntry> Entries { get; set; } = [];
     /// <summary>Файли, які НЕ вдалося зберегти. Знімок з помилками позначається неповним — помилки не ховаються.</summary>
@@ -116,8 +117,12 @@ public sealed class Snapshot
         repo.Checksums.Flush();
     }
 
-    public static Snapshot Load(Repository repo, string name) =>
-        Deserialize(name, repo.OpenObject(BlobKind.Snapshot, name, repo.Storage.ReadAll(RepoPaths.Snapshot(name))));
+    public static Snapshot Load(Repository repo, string name)
+    {
+        var s = Deserialize(name, repo.OpenObject(BlobKind.Snapshot, name, repo.Storage.ReadAll(RepoPaths.Snapshot(name))));
+        repo.KnownOrigins[name] = s.Origin;
+        return s;
+    }
 
     /// <summary>Імена знімків, від найстарішого до найновішого (ім'я починається з дати).</summary>
     public static List<string> List(Repository repo) =>

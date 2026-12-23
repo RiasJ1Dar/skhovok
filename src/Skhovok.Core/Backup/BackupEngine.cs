@@ -32,6 +32,8 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
     /// Вміст, змінений без зміни дати, потрапить у знімок, а в журнал — окремим рядком.
     /// </summary>
     public bool VerifyHashes { get; init; }
+    /// <summary>Чий це бекап.</summary>
+    public Origin Origin { get; init; } = Origin.Here;
 
     public Snapshot Run(IReadOnlyList<SourceSetting> sources, int threads = 0, CancellationToken ct = default)
     {
@@ -148,8 +150,8 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
         {
             Name = RepoPaths.NewTimedName(nameTime),
             TimeUtc = started,
-            Host = Environment.MachineName,
-            User = Environment.UserName,
+            Host = Origin.Host,
+            User = Origin.User,
             // InformationalVersion — «0.5.0+коміт», спільна для програми і ядра (src\Directory.Build.props).
             ProgramVersion = typeof(BackupEngine).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
                                  .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion
@@ -162,6 +164,7 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
             UploadedBytes = Interlocked.Read(ref progress.BytesUploaded),
         };
         snap.Save(repo);
+        EnsureChunksSurvived(snap, written);
         cache.RetainOnly(seen.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase));
         cache.Save();
         if (VerifyHashes)
@@ -170,6 +173,23 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
         progress.Phase = snap.IsComplete ? "Готово" : "Готово з помилками";
         progress.Info($"Знімок {snap.Name}: {snap.FileCount:N0} файлів, нових даних {Format.Bytes(snap.NewBytes)}, записано {Format.Bytes(snap.UploadedBytes)}, помилок {snap.Errors.Count}.");
         return snap;
+    }
+
+    /// <summary>
+    /// Чистка на ІНШОМУ ПК могла прибрати блоки, які цей бекап вважав наявними і тому не залив. Ознака чистки — зник
+    /// індексний файл, прочитаний на початку. Знімок із дірами не лишається: краще повторити, ніж дізнатись під час відновлення.
+    /// </summary>
+    private void EnsureChunksSurvived(Snapshot snap, IReadOnlyList<(ChunkId Id, BlobLocation Location)> written)
+    {
+        repo.Storage.Refresh();
+        var now = repo.Storage.List(RepoPaths.Index).ToHashSet(StringComparer.Ordinal);
+        if (repo.LoadedIndexFiles.All(now.Contains)) return;
+        progress.Info("Поки йшов бекап, сховище почистив інший комп'ютер — перевіряю, чи все на місці.");
+        repo.ReloadIndex();
+        if (snap.Entries.All(e => e.Chunks.All(repo.Index.ContainsKey))) return;
+        repo.Storage.Delete(RepoPaths.Snapshot(snap.Name));
+        repo.Checksums.Flush();
+        throw new VaultChangedException("Поки йшов бекап, інший комп'ютер почистив сховище, і частини даних уже немає. Зробіть бекап ще раз.");
     }
 
     private void Walk(SourceSetting src, List<Item> items, ConcurrentBag<SnapshotError> errors, CancellationToken ct)

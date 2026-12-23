@@ -17,7 +17,7 @@ if (args.Length > 0 && args[0] == "--discover")
 }
 var only = args.Length > 0 ? args[0] : null;
 var checks = CryptoChecks.All()
-    .Concat(RepoChecks.All())
+    .Concat(RepoChecks.All()).Concat(ReceiveChecks.All())
     .Concat(PackChecks.All())
     .Concat(ScheduleChecks.All())
     .Concat(GuardChecks.All())

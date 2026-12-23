@@ -12,6 +12,7 @@
 #define AppName "Сховок"
 #define AppExe "Skhovok.exe"
 #define TaskName "Skhovok Daily Backup"
+#define ReceiveTaskName "Skhovok Receive"
 
 [Setup]
 AppId={{6F1B2D4E-9C3A-4E7B-8A51-2D0C7E9F4B13}
@@ -81,8 +82,9 @@ Filename: "{app}\{#AppExe}"; Description: "Запустити Сховок"; Fla
 Type: files; Name: "{app}\*.old"
 
 [UninstallRun]
-; Задача планувальника вказує на exe, якого після видалення не буде — прибрати її.
+; Задачі планувальника вказують на exe, якого після видалення не буде — прибрати їх.
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""{#TaskName}"" /F"; Flags: runhidden; RunOnceId: "DelSchedTask"
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""{#ReceiveTaskName}"" /F"; Flags: runhidden; RunOnceId: "DelReceiveTask"
 
 [Code]
 const

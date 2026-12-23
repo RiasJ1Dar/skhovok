@@ -59,6 +59,17 @@ internal static class Notifier
             ShowLimited(s.Local, "backup-problems", TimeSpan.FromHours(12), "Сховок: бекап з проблемами", Cap(s.Local.LastRunSummary) + ".", error: false);
     }
 
+    /// <summary>Після отримання за розкладом: зупинка сторожем або файли, які не вдалося покласти. Немає мережі — не привід турбувати.</summary>
+    public static void AfterScheduledReceive(Session s, List<ReceiveOutcome> got)
+    {
+        if (s.HeldReceives() is [var held, ..])
+            ShowLimited(s.Local, "receive-hold", TimeSpan.FromDays(1), "Сховок: отримання теки зупинено",
+                $"«{held.Item.Source}»: {held.State.Hold}. Можлива робота вірусу. Файли тут не змінено — відкрийте Сховок → «З іншого ПК».", error: true);
+        else if (got.FirstOrDefault(o => o.Problem is not null || o.Result!.Errors.Count > 0) is { } bad)
+            ShowLimited(s.Local, "receive-problems", TimeSpan.FromDays(1), "Сховок: не всі файли отримано",
+                $"«{bad.Item.Source}»: " + (bad.Problem ?? $"не вдалося {bad.Result!.Errors.Count:N0}, наприклад {bad.Result.Errors[0].Path}: {bad.Result.Errors[0].Message}"), error: false);
+    }
+
     public static void BackupFailed(LocalState local, string message)
     {
         var last = local.LastBackupOk()?.ToLocalTime();

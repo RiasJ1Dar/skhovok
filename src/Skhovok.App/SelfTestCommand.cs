@@ -281,6 +281,59 @@ internal static class SelfTestCommand
         }
         TryDelete(mirrorDir);
 
+        // ── 7г. Другий ПК ───────────────────────────────────────
+        // Окреме підключення до того самого сховища — як інший комп'ютер зі своєю текою.
+        r.Step("Другий ПК: його тека з'являється тут, а версії одне одному не заважають");
+        var laptop = new Origin("SELFTEST-LAPTOP", "selftest");
+        var there = Path.Combine(work, "другий-ПК");
+        var hereDir = Path.Combine(work, "отримано-з-другого-ПК");
+        for (int i = 0; i < 12; i++)
+        {
+            var f = Path.Combine(there, i % 3 == 0 ? "Вкладена тека" : "", $"документ {i}.bin");
+            Directory.CreateDirectory(Path.GetDirectoryName(f)!);
+            File.WriteAllBytes(f, RandomNumberGenerator.GetBytes(20_000 + i * 7_000));
+        }
+        SourceSetting[] thereSrc = [new() { Name = "Тека ноутбука", Path = there }];
+        var mineBefore = Snapshot.List(repo2);
+        var storageB = OpenStorage(local, work);
+        using (var repoB = Repository.OpenWithPassword(storageB, password))
+        {
+            Snapshot BackupB() { repoB.ReloadIndex(); return new BackupEngine(repoB, FileCache.InMemory(), new BackupProgress()) { Origin = laptop }.Run(thereSrc); }
+            var state = new Core.Receive.ReceiveState();
+            Core.Receive.ReceiveResult Get()
+            {
+                repo2.ReloadIndex();
+                return new Core.Receive.ReceiveEngine(repo2, new BackupProgress()).Run(Snapshot.Load(repo2, Origins.LatestOf(repo2, laptop)!), thereSrc[0].Name, hereDir, state, new GuardSetting());
+            }
+            bool SameTrees(params string[] except) => Manifest(there).All(kv => except.Contains(Path.GetFileName(kv.Key)) || Manifest(hereDir).TryGetValue(kv.Key, out var h) && h == kv.Value);
+
+            sw.Restart();
+            BackupB();
+            var g1 = Get();
+            r.Check(g1.Ok && g1.Created == 12 && SameTrees(), $"отримано {g1.Created}/12 файлів, SHA-256 кожного збігається ({sw.Elapsed.TotalSeconds:F1} с)");
+            var g2 = Get();
+            r.Check(g2.Ok && g2.Same == 12 && g2.Bytes == 0, "повторне отримання нічого не завантажує");
+
+            File.WriteAllText(Path.Combine(there, "документ 1.bin"), "змінено на другому ПК");
+            File.WriteAllText(Path.Combine(there, "документ 2.bin"), "змінено на другому ПК");
+            File.WriteAllText(Path.Combine(hereDir, "документ 2.bin"), "змінено і тут");
+            File.Delete(Path.Combine(there, "документ 4.bin"));
+            BackupB();
+            var g3 = Get();
+            r.Check(g3.Ok && g3.Updated == 1 && g3.Beside == 1 && SameTrees("документ 2.bin"), $"оновлено {g3.Updated}, поруч зі зміненим тут — {g3.Beside}");
+            r.Check(File.ReadAllText(Path.Combine(hereDir, "документ 2.bin")) == "змінено і тут" && File.Exists(Path.Combine(hereDir, "документ 4.bin")),
+                "правку цього ПК не затерто, видалене там лишилося тут");
+
+            var prB = new PruneEngine(repoB, new BackupProgress()) { Origin = laptop }.Run(new RetentionPolicy { KeepLast = 1, KeepWeekly = 0 }, allowRepack: false);
+            repo2.ReloadIndex();
+            r.Check(prB.SnapshotsRemoved == 1 && mineBefore.All(Snapshot.List(repo2).Contains), "чистка на другому ПК прибрала лише його стару версію");
+            var both = new CheckEngine(repo2, new BackupProgress()).Run(full: true);
+            r.Check(both.Ok, $"повна перевірка сховища двох ПК: проблем {both.Problems.Count}");
+        }
+        (storageB as IDisposable)?.Dispose();
+        TryDelete(there);
+        TryDelete(hereDir);
+
         // ── 8. Підміна в хмарі ──────────────────────────────────
         r.Step("Підміна одного байта в сховищі має бути помічена");
         var inner = repo2.Checksums.Inner;

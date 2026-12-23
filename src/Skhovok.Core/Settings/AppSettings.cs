@@ -173,6 +173,8 @@ public sealed class AppSettings
     public GuardSetting Guard { get; set; } = new();
     /// <summary>Шлях — локальний для цього ПК; у копії налаштувань у сховищі він теж є, але на іншому ПК просто не знайдеться.</summary>
     public MirrorSetting Mirror { get; set; } = new();
+    /// <summary>Теки інших ПК, які з'являються й тут.</summary>
+    public ReceiveSetting Receive { get; set; } = new();
     public AutoDiscoverSetting AutoDiscover { get; set; } = new();
     public UpdateSetting Updates { get; set; } = new();
     public AppearanceSetting Appearance { get; set; } = new();

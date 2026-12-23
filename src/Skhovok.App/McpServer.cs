@@ -152,7 +152,7 @@ internal static class McpTools
         };
     }
 
-    const string VersionArg = "Версія: повне ім'я з versions, його початок (напр. «20261213-1456») або «latest». Типово — найновіша.";
+    const string VersionArg = "Версія: повне ім'я з versions, його початок (напр. «20261213-1456») або «latest». Типово — найновіша версія цього ПК.";
 
     [McpServerTool(Name = "status", Title = "Стан бекапів", ReadOnly = true, Idempotent = true, OpenWorld = false)]
     [Description("Стан: останній бекап і результат, наступний за розкладом, тривога сторожа від шифрувальників, повна перевірка, друга копія, скільки версій і чи йде зараз операція. Почни з нього.")]
@@ -183,7 +183,7 @@ internal static class McpTools
         Run("search", () => SearchText(Clean(query) ?? "", Math.Clamp(limit, 1, 200)));
 
     [McpServerTool(Name = "diff", Title = "Що змінилось", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Порівняння двох версій: додано, змінено (за хешем), видалено. Типово — дві останні.")]
+    [Description("Порівняння двох версій: додано, змінено (за хешем), видалено. Типово — дві останні версії цього ПК.")]
     public static CallToolResult Diff(
         [Description("Старіша версія. " + VersionArg)] string? from = null,
         [Description("Новіша версія. " + VersionArg)] string? to = null,
@@ -242,7 +242,7 @@ internal static class McpTools
     {
         var names = Snapshot.List(repo);
         if (names.Count == 0) throw new InvalidOperationException("У сховищі ще немає жодної версії.");
-        if (version is null || version.Equals("latest", StringComparison.OrdinalIgnoreCase)) return names[^1];
+        if (version is null || version.Equals("latest", StringComparison.OrdinalIgnoreCase)) return Origins.LatestOf(repo, Origin.Here) ?? names[^1];
         if (names.Contains(version)) return version;
         var hits = names.Where(n => n.StartsWith(version, StringComparison.OrdinalIgnoreCase)).ToList();
         return hits.Count switch
@@ -283,6 +283,12 @@ internal static class McpTools
             sb.AppendLine(local.LastFullCheck(id) is { } fc ? $"Повна перевірка: {When(fc)}." : "Повної перевірки ще не було.");
             if (settings.Mirror.Enabled)
                 sb.AppendLine($"Друга копія: {settings.Mirror.Path}, " + (s.LastMirror is { } m ? $"оновлено {When(m)}." : "ще не оновлювалась."));
+            foreach (var i in settings.Receive.Items.Where(i => i.Enabled))
+            {
+                var st = s.ReceiveStatus(i);
+                sb.AppendLine($"Отримується «{i.Source}» з ПК {i.Origin.Title} у {i.Path}: " +
+                              (st.LastUtc is { } lu ? $"{When(lu)} — {(st.LastOk ? "гаразд" : "НЕ ВСЕ")}, {st.LastSummary}." : "ще не отримували."));
+            }
             var names = Snapshot.List(s.Repo);
             sb.AppendLine(names.Count > 0 ? $"Версій у сховищі: {names.Count}, найновіша — {names[^1]}." : "Версій у сховищі ще немає.");
             sb.AppendLine(OperationRunning(id) ? "Зараз іде операція зі сховищем (бекап, перевірка чи відновлення)." : "Зараз жодна операція не йде.");
@@ -368,10 +374,9 @@ internal static class McpTools
     static string DiffText(string? from, string? to, int limit)
     {
         var s = Open();
-        var names = Snapshot.List(s.Repo);
         var newer = Resolve(s.Repo, to);
         var older = from is not null ? Resolve(s.Repo, from)
-            : names.IndexOf(newer) is > 0 and var i ? names[i - 1] : throw new InvalidOperationException("Немає старішої версії для порівняння.");
+            : Origins.Previous(s.Repo, newer) ?? throw new InvalidOperationException("Немає старішої версії того самого ПК для порівняння.");
         var d = SnapshotDiff.Compare(Snapshot.Load(s.Repo, older), Snapshot.Load(s.Repo, newer));
         var sb = new StringBuilder($"{older} → {newer}: додано {d.Added:N0}, змінено {d.Changed:N0}, видалено {d.Removed:N0}, без змін {d.Unchanged:N0}.\n");
         foreach (var c in d.Changes.Take(limit))
@@ -399,13 +404,6 @@ internal static class McpTools
     }
 
     /// <summary>Тека з ключем і журналами та локальне сховище — у бекап не додаються.</summary>
-    static IEnumerable<string> Forbidden()
-    {
-        yield return LocalState.Dir;
-        var repo = LocalState.Load().RepoPath;
-        if (repo.Length > 0 && !StorageLocation.IsDrive(repo)) yield return repo;
-    }
-
     static string AddSourceText(string path, string? name, string? profile)
     {
         var prof = profile?.ToLowerInvariant() switch
@@ -415,7 +413,7 @@ internal static class McpTools
             "agent" => SourceProfile.Agent,
             _ => throw new ArgumentException($"Невідомий профіль «{profile}»: documents, code або agent."),
         };
-        var forbidden = Forbidden().ToList();
+        var forbidden = Session.ServiceFolders(LocalState.Load()).ToList();
         // Під замком на свіжій версії: вікно чи бекап з автопошуком могли щойно записати своє.
         var src = LocalState.EditSettings(s => SourceEditor.Add(s, path, name, prof, forbidden)).Result;
         Log.Write($"Агент (MCP) додав у «Мої файли»: «{src.Name}» = {src.Path} ({src.Profile}).");

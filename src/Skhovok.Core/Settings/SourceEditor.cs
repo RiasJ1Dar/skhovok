@@ -90,13 +90,13 @@ public static class SourceEditor
         Enabled = s.Enabled, Name = s.Name, Path = s.Path, Profile = s.Profile, ExtraExcludes = [.. s.ExtraExcludes],
     };
 
-    static string Normalize(string p)
+    internal static string Normalize(string p)
     {
         var full = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(p.Trim()));
         return full.Length == 2 && full[1] == ':' ? full + "\\" : full;
     }
 
-    static bool Inside(string path, string dir) =>
+    internal static bool Inside(string path, string dir) =>
         path.Equals(dir, StringComparison.OrdinalIgnoreCase) ||
         path.StartsWith(dir.EndsWith('\\') ? dir : dir + "\\", StringComparison.OrdinalIgnoreCase);
 }

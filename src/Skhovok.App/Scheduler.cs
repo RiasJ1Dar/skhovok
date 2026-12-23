@@ -17,17 +17,48 @@ namespace Skhovok.App;
 /// </summary>
 public static class Scheduler
 {
-    public const string TaskName = "Skhovok Daily Backup"; // ім'я не міняти: за ним задачу прибирає інсталятор
+    // Імен не міняти: за ними задачі прибирає інсталятор.
+    public const string TaskName = "Skhovok Daily Backup";
+    /// <summary>Отримання тек з інших ПК. Окрема задача: працює і там, де власний бекап вимкнено.</summary>
+    public const string ReceiveTaskName = "Skhovok Receive";
+    const string BackupArgs = "backup --scheduled --if-due", ReceiveArgs = "receive --scheduled --if-due";
 
-    public static void Enable(TimeOnly at)
+    /// <summary>Режим перевірок (SKHOVOK_HOME): задачі в Windows — справжні, людини, тому їх не міняємо.</summary>
+    static bool Isolated => Environment.GetEnvironmentVariable("SKHOVOK_HOME") is { Length: > 0 };
+
+    public static void Enable(TimeOnly at) =>
+        Create(TaskName, "Сховок: зашифрований бекап за розкладом; прострочений доганяється при першій можливості", at, "PT5M", BackupArgs);
+
+    // Бекап починається о рівній годині чи о пів — отримання зсунуто, щоб не чекали одне на одного.
+    static void EnableReceive() =>
+        Create(ReceiveTaskName, "Сховок: забрати нове з тек інших ваших комп'ютерів", new TimeOnly(0, 20), "PT12M", ReceiveArgs);
+
+    /// <summary>Задача отримання є тоді й лише тоді, коли є що отримувати автоматично. Повертає, що змінено (null — нічого).</summary>
+    public static string? SyncReceive(ReceiveSetting r)
     {
+        if (Isolated) return null;
+        bool exists = TryRun(out var xml, "/Query", "/TN", ReceiveTaskName, "/XML");
+        if (!r.Automatic)
+        {
+            if (!exists) return null;
+            Run("/Delete", "/TN", ReceiveTaskName, "/F");
+            return "Автоматичне отримання тек вимкнено.";
+        }
+        if (exists && IsCurrent(xml, ReceiveArgs)) return null;
+        EnableReceive();
+        return "Задачу отримання тек створено.";
+    }
+
+    static void Create(string name, string about, TimeOnly at, string logonDelay, string arguments)
+    {
+        if (Isolated) { Log.Write($"Режим перевірок: задачу Windows «{name}» не змінено."); return; }
         var exe = Environment.ProcessPath ?? throw new InvalidOperationException("Невідомий шлях до програми.");
         var user = $"{Environment.UserDomainName}\\{Environment.UserName}";
         var start = DateTime.Today.Add(at.ToTimeSpan()).ToString("yyyy-MM-ddTHH:mm:ss");
         var xml = $"""
             <?xml version="1.0" encoding="UTF-16"?>
             <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-              <RegistrationInfo><Description>Сховок: зашифрований бекап за розкладом; прострочений доганяється при першій можливості</Description></RegistrationInfo>
+              <RegistrationInfo><Description>{SecurityElement.Escape(about)}</Description></RegistrationInfo>
               <Triggers>
                 <CalendarTrigger>
                   <StartBoundary>{start}</StartBoundary>
@@ -38,7 +69,7 @@ public static class Scheduler
                 <LogonTrigger>
                   <Enabled>true</Enabled>
                   <UserId>{SecurityElement.Escape(user)}</UserId>
-                  <Delay>PT5M</Delay>
+                  <Delay>{logonDelay}</Delay>
                 </LogonTrigger>
               </Triggers>
               <Principals>
@@ -60,20 +91,20 @@ public static class Scheduler
               <Actions Context="Author">
                 <Exec>
                   <Command>{SecurityElement.Escape(exe)}</Command>
-                  <Arguments>backup --scheduled --if-due</Arguments>
+                  <Arguments>{arguments}</Arguments>
                 </Exec>
               </Actions>
             </Task>
             """;
-        var tmp = Path.Combine(Path.GetTempPath(), "skhovok-task.xml");
+        var tmp = Path.Combine(Path.GetTempPath(), $"skhovok-task-{Environment.ProcessId}.xml");
         File.WriteAllText(tmp, xml, Encoding.Unicode);
-        try { Run("/Create", "/TN", TaskName, "/XML", tmp, "/F"); }
+        try { Run("/Create", "/TN", name, "/XML", tmp, "/F"); }
         finally { File.Delete(tmp); }
     }
 
     public static void Disable()
     {
-        if (IsEnabled()) Run("/Delete", "/TN", TaskName, "/F");
+        if (!Isolated && IsEnabled()) Run("/Delete", "/TN", TaskName, "/F");
     }
 
     public static bool IsEnabled() => TryRun(out _, "/Query", "/TN", TaskName);
@@ -82,9 +113,10 @@ public static class Scheduler
     /// Задачу треба перестворити: її зробила стара версія (без <c>--if-due</c>) або вона вказує на інший exe
     /// (програму перенесено, напр. з AppData у Program Files).
     /// </summary>
-    public static bool IsOutdated() => TryRun(out var xml, "/Query", "/TN", TaskName, "/XML") &&
-        (!xml.Contains("--if-due", StringComparison.Ordinal) ||
-         Environment.ProcessPath is { } exe && !xml.Contains($"<Command>{SecurityElement.Escape(exe)}</Command>", StringComparison.OrdinalIgnoreCase));
+    public static bool IsOutdated() => TryRun(out var xml, "/Query", "/TN", TaskName, "/XML") && !IsCurrent(xml, BackupArgs);
+
+    static bool IsCurrent(string xml, string arguments) => xml.Contains(arguments, StringComparison.Ordinal) &&
+        (Environment.ProcessPath is not { } exe || xml.Contains($"<Command>{SecurityElement.Escape(exe)}</Command>", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Розклад увімкнено в налаштуваннях, а задачі немає чи вона застаріла — створити заново на цей exe.
@@ -101,10 +133,12 @@ public static class Scheduler
     /// <summary><c>Skhovok.exe schedule --repair</c>: 0 — гаразд (зроблено або не треба), 1 — не вдалося (у журналі).</summary>
     public static int RepairFromSettings()
     {
-        if (Environment.GetEnvironmentVariable("SKHOVOK_HOME") is { Length: > 0 }) return 0;
+        if (Isolated) return 0;
         try
         {
-            if (LocalState.LoadSettings() is { } s && Repair(s.Schedule) is { } done) Log.Write("Після встановлення: " + done);
+            if (LocalState.LoadSettings() is not { } s) return 0;
+            if (Repair(s.Schedule) is { } done) Log.Write("Після встановлення: " + done);
+            if (SyncReceive(s.Receive) is { } got) Log.Write("Після встановлення: " + got);
             return 0;
         }
         catch (InvalidOperationException ex)

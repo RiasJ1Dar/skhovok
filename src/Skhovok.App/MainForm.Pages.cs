@@ -165,6 +165,7 @@ internal sealed partial class MainForm
         _snapList.Columns.Add("Дата", Ui.Px(160));
         _snapList.Columns.Add("Файлів", Ui.Px(70), HorizontalAlignment.Right);
         _snapList.Columns.Add("Обсяг", Ui.Px(80), HorizontalAlignment.Right);
+        _snapList.Columns.Add("Комп'ютер", 0);
         _snapList.SelectedIndexChanged += async (_, _) => await OpenSelectedSnapshot();
         _tree.BackColor = Theme.Colors.Card;
         _tree.ForeColor = Theme.Colors.Text;
@@ -214,6 +215,13 @@ internal sealed partial class MainForm
         return Fill(split, Ui.Row(Ui.Inline("3."), _restoreSel, restoreAll, diff, _snapErrors),
             Ui.Header("Відновити", "Поверніть файл таким, яким він був у день бекапу. Теперішні файли не перезаписуються: ви оберете, у яку теку покласти відновлене."),
             Ui.Row(Ui.Inline("Не знаєте дати?"), _search, find, refresh));
+    }
+
+    /// <summary>Колонка «Комп'ютер» — лише коли їх кілька; місце їй дає кількість файлів.</summary>
+    private void ShowOriginColumn(bool on)
+    {
+        var w = on ? new[] { 122, 0, 76, 112 } : [160, 70, 80, 0];
+        for (int i = 0; i < w.Length; i++) _snapList.Columns[i].Width = Ui.Px(w[i]);
     }
 
     private void UpdateRestoreButton()

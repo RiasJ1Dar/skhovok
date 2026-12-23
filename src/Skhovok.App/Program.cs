@@ -36,7 +36,7 @@ static class Program
             UpdateFlow.AfterStart();
             return UpdateCommand.Run(args[1..]);
         }
-        if (args.Length > 0 && args[0] is "backup" or "check" or "restore")
+        if (args.Length > 0 && args[0] is "backup" or "check" or "restore" or "receive")
             return RunCommand(args);
         if (args.Length > 0 && args[0] == "gdrive")
             return GDriveCommand.Run(args[1..]);
@@ -99,7 +99,8 @@ static class Program
     [DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
 
     /// <summary>
-    /// Режим без вікна: <c>Skhovok.exe backup [--scheduled] [--if-due]</c>, <c>Skhovok.exe check [--full]</c>.
+    /// Режим без вікна: <c>Skhovok.exe backup [--scheduled] [--if-due]</c>, <c>Skhovok.exe check [--full]</c>,
+    /// <c>Skhovok.exe receive [--scheduled] [--if-due]</c> — забрати нове з тек інших ПК.
     /// Потрібен збережений на ПК ключ (галочка «пам'ятати ключ»). Результат — у журналі і коді виходу.
     /// <c>--if-due</c> — бекап лише якщо після призначеного моменту (напр. неділя 21:00) вдалого ще не було:
     /// так Планувальник може смикати програму щодня і при вході в Windows, а прострочений бекап доганяється.
@@ -109,7 +110,7 @@ static class Program
         AttachConsole(-1);
         void Say(string s) { Console.WriteLine(s); }
         var local = LocalState.Load();
-        var scheduled = args[0] == "backup" && args.Contains("--scheduled");
+        var scheduled = args[0] is "backup" or "receive" && args.Contains("--scheduled");
         var notify = scheduled && (LocalState.LoadSettings() ?? new()).Schedule.Notify;
         try
         {
@@ -123,6 +124,11 @@ static class Program
                     return 0;
                 }
                 Log.Write($"Бекап прострочено (останній вдалий: {(last is { } l ? l.ToString("dd.MM.yyyy HH:mm") : "не було")}; розклад — {sched.Describe()}) — запускаю.");
+            }
+            if (args[0] == "receive" && args.Contains("--if-due") && !(LocalState.LoadSettings() ?? new()).Receive.Due(local.LastReceive(), DateTime.UtcNow))
+            {
+                Say($"Отримувати ще не час (востаннє — {local.LastReceive()?.ToLocalTime():dd.MM.yyyy HH:mm}).");
+                return 0;
             }
             using var session = Session.TryResume(local)
                 ?? throw new InvalidOperationException("Сховище не налаштоване або ключ не збережено на цьому ПК. Відкрийте Сховок і увійдіть з галочкою «Пам'ятати ключ».");
@@ -147,6 +153,17 @@ static class Program
                 while (p.Log.TryDequeue(out var line)) Say(line);
                 if (notify) Notifier.AfterScheduledBackup(session);
             }
+            else if (args[0] == "receive")
+            {
+                var got = session.Receive(p, cts.Token, scheduled);
+                foreach (var o in got)
+                    Say(o.Result is { } r
+                        ? $"«{o.Item.Source}» → {o.Item.Path}: нових {r.Created:N0}, оновлено {r.Updated:N0}, поруч {r.Beside:N0}, без змін {r.Same:N0}, помилок {r.Errors.Count}" + (r.Hold is null ? "" : "; ЗУПИНЕНО: " + r.Hold)
+                        : $"«{o.Item.Source}» → {o.Item.Path}: НЕ ВДАЛОСЯ: {o.Problem}");
+                if (got.Count == 0) Say("Нового немає.");
+                code = got.All(o => o.Result is { Ok: true }) ? 0 : 1;
+                if (notify) Notifier.AfterScheduledReceive(session, got);
+            }
             else if (args[0] == "restore")
             {
                 // restore <порожня тека> [--filter частина/шляху] — остання версія; кожен файл звіряється Купиною-512.
@@ -162,7 +179,7 @@ static class Program
                 var last = vi > 0 && vi + 1 < args.Length
                     ? names.SingleOrDefault(n => n.StartsWith(args[vi + 1], StringComparison.OrdinalIgnoreCase))
                       ?? throw new ArgumentException($"Немає (або кілька) версій, що починаються з «{args[vi + 1]}».")
-                    : names.LastOrDefault() ?? throw new InvalidOperationException("У сховищі ще немає версій.");
+                    : Core.Repo.Origins.LatestOf(session.Repo, Core.Repo.Origin.Here) ?? names.LastOrDefault() ?? throw new InvalidOperationException("У сховищі ще немає версій.");
                 var snap = Core.Repo.Snapshot.Load(session.Repo, last);
                 var r = session.Restore(snap, to, filter, Core.Restore.ExistingFileMode.Skip, p, cts.Token);
                 Say($"Відновлено з версії {snap.TimeUtc.ToLocalTime():dd.MM.yyyy HH:mm} у {to}: файлів {r.Files:N0}, {Format.Bytes(r.Bytes)}, помилок {r.Errors.Count}.");
@@ -178,11 +195,17 @@ static class Program
             while (p.Log.TryDequeue(out var line)) Say(line);
             return code;
         }
+        catch (BusyException ex) when (scheduled)
+        {
+            Log.Write($"{string.Join(' ', args)}: відкладено — {ex.Message}");
+            Say(ex.Message);
+            return 0;
+        }
         catch (Exception ex)
         {
             Log.Write($"{string.Join(' ', args)}: ПОМИЛКА — {ex}");
             Say("ПОМИЛКА: " + ex.Message);
-            if (notify) Notifier.BackupFailed(local, ex.Message);
+            if (notify && args[0] == "backup") Notifier.BackupFailed(local, ex.Message);
             return 2;
         }
     }

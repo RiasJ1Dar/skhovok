@@ -304,6 +304,11 @@ public sealed record PruneResult(int SnapshotsRemoved, int PacksRemoved, int Pac
 /// </summary>
 public sealed class PruneEngine(Repository repo, BackupProgress progress)
 {
+    /// <summary>Чиї версії чистити.</summary>
+    public Origin Origin { get; init; } = Origin.Here;
+    /// <summary>Для перевірок: виконується, коли непотрібне вже визначено, але ще не видалено.</summary>
+    internal Action? BeforeDelete { get; init; }
+
     /// <param name="allowRepack">Перепакування читає старі пакети — на Google Drive це завантаження. В автоматичному режимі вимкнено.</param>
     public PruneResult Run(RetentionPolicy policy, bool dryRun = false, bool allowRepack = true, CancellationToken ct = default)
     {
@@ -312,7 +317,11 @@ public sealed class PruneEngine(Repository repo, BackupProgress progress)
         // інакше не потрапить у «лишаються», і його пакети підуть під видалення як нічиї.
         repo.Storage.Refresh();
         var all = Snapshot.List(repo);
-        var keep = Retention.SelectToKeep(all, policy);
+        // Правило — лише для версій ЦЬОГО ПК. Чужі лишаються всі: у того ПК своє правило, і чистить він сам.
+        // Нечитабельний знімок чистять як свій: інакше він застряг би в сховищі назавжди.
+        var foreign = all.Where(n => Origins.Of(repo, n) is { } o && !o.Equals(Origin)).ToHashSet(StringComparer.Ordinal);
+        var keep = Retention.SelectToKeep(all.Where(n => !foreign.Contains(n)).ToList(), policy);
+        keep.UnionWith(foreign);
         var remove = all.Where(n => !keep.Contains(n)).ToList();
         progress.Info($"Знімків {all.Count}: лишаються {keep.Count}, видаляються {remove.Count}.");
         if (dryRun) return new PruneResult(remove.Count, 0, 0, 0);
@@ -352,6 +361,7 @@ public sealed class PruneEngine(Repository repo, BackupProgress progress)
             if (repo.Storage.ModifiedUtc(RepoPaths.Pack(orphan)) < DateTime.UtcNow.AddDays(-1)) toDelete.Add(orphan);
         }
 
+        BeforeDelete?.Invoke();
         progress.Phase = "Перепакування";
         var writer = new PackWriter(repo);
         var newIndex = new Dictionary<ChunkId, BlobLocation>();
@@ -374,6 +384,17 @@ public sealed class PruneEngine(Repository repo, BackupProgress progress)
         {
             if (gone.Contains(pack)) continue;
             foreach (var (id, loc) in chunks) newIndex.TryAdd(id, loc);
+        }
+        // Інший ПК міг тим часом завершити бекап, що спирається на блоки, які ми визнали непотрібними. Тоді нічого не чіпаємо:
+        // нові пакети стануть «нічиїми» і приберуться наступного разу.
+        repo.Storage.Refresh();
+        if (Snapshot.List(repo).Except(keep).Any())
+        {
+            repo.ReloadIndex();
+            progress.Phase = "Чистку відкладено";
+            progress.Info("Поки йшла чистка, інший комп'ютер зробив бекап. Місце звільниться наступного разу.");
+            repo.Checksums.Flush();
+            return new PruneResult(remove.Count, 0, 0, 0);
         }
         IndexFile.Write(repo, newIndex.Select(kv => (kv.Key, kv.Value)).ToList());
         foreach (var f in consumedIndexFiles) repo.Storage.Delete($"{RepoPaths.Index}/{f}");

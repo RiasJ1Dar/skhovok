@@ -126,6 +126,7 @@ internal sealed partial class MainForm
         if (gridClean) FillGrid();
         else SaveIfEdited();
         UpdateAutoTexts();
+        RefreshReceive();
         RefreshOverview();
     }
 
@@ -575,6 +576,7 @@ internal sealed partial class MainForm
                 afterOk?.Invoke();
             }
             RefreshOverview();
+            RefreshReceive();
             UpdateMaintenanceTexts();
         }
     }
@@ -642,9 +644,26 @@ internal sealed partial class MainForm
         }
         catch (IOException ex) { Ui.Error(this, "Сховище недоступне: " + ex.Message); return; }
         foreach (var n in Enumerable.Reverse(names))
-            _snapList.Items.Add(new ListViewItem([Snapshot.TimeFromName(n).ToLocalTime().ToString("dd.MM.yyyy HH:mm"), "…", ""]) { Tag = n });
+            _snapList.Items.Add(new ListViewItem([Snapshot.TimeFromName(n).ToLocalTime().ToString("dd.MM.yyyy HH:mm"), "…", "", ""]) { Tag = n });
         if (_snapList.Items.Count == 0) _tree.Nodes.Add("Копій ще немає — зробіть перший бекап на «Головній».");
         else _snapList.Items[0].Selected = true; // найновіша — одразу відкрита
+        _ = ShowOrigins(names);
+    }
+
+    /// <summary>Якщо в сховищі версії кількох ПК — показати, чия яка. Уперше це читання знімків, тому у фоні.</summary>
+    private async Task ShowOrigins(List<string> names)
+    {
+        Dictionary<string, Origin?> whose;
+        try
+        {
+            whose = await this.OffUi(() => { var d = names.ToDictionary(n => n, n => Origins.Of(_s.Repo, n)); _s.SaveOrigins(); return d; });
+        }
+        catch (Exception ex) when (ex is IOException or HttpRequestException) { Log.Write("Чиї версії — не дізнались: " + ex.Message); return; }
+        if (IsDisposed) return;
+        var several = whose.Values.Where(o => o is not null).Distinct().Count() > 1;
+        foreach (ListViewItem i in _snapList.Items)
+            if (whose.TryGetValue((string)i.Tag!, out var o)) i.SubItems[3].Text = o is null ? "?" : o.Equals(Origin.Here) ? "цей" : o.Host;
+        ShowOriginColumn(several);
     }
 
     private async Task OpenSelectedSnapshot()
@@ -733,18 +752,15 @@ internal sealed partial class MainForm
     {
         if (_snapList.SelectedItems.Count == 0) { Ui.Note(this, "Оберіть дату", "Оберіть дату ліворуч — її буде порівняно з попередньою."); return; }
         var name = (string)_snapList.SelectedItems[0].Tag!;
-        List<string> names;
-        try { names = Snapshot.List(_s.Repo); }
-        catch (IOException ex) { Ui.Error(this, "Сховище недоступне: " + ex.Message); return; }
-        var i = names.IndexOf(name);
-        if (i <= 0)
+        string? older;
+        try { older = await this.OffUi(() => Origins.Previous(_s.Repo, name)); }
+        catch (Exception ex) when (ex is IOException or HttpRequestException) { Ui.Error(this, "Сховище недоступне: " + ex.Message); return; }
+        if (older is null)
         {
-            Ui.Note(this, "Порівняти нема з чим", names.Count < 2
-                ? "Поки що є лише одна копія. Порівняти можна буде після наступного бекапу."
-                : "Це найстаріша копія. Оберіть новішу.");
+            Ui.Note(this, "Порівняти нема з чим", "Це найперша копія цього комп'ютера. Оберіть новішу або зачекайте наступного бекапу.");
             return;
         }
-        await ShowDiff(names[i - 1], name);
+        await ShowDiff(older, name);
     }
 
     private async Task ShowGuardDiff()

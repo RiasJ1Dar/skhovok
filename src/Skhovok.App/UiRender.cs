@@ -36,6 +36,29 @@ internal static class UiRender
         var (repo, code) = Repository.Create(new FolderStorage(Path.Combine(work, "сховище")), "тестовий пароль для розмітки");
         var blank = LocalState.Load();
         using var session = Session.Start(LocalState.Load(), repo, rememberKey: false);
+        // Інший ПК у тому самому сховищі: одну його теку отримуємо, другу лишаємо вибрати в діалозі.
+        var other = new Origin("НОУТБУК", "Олена");
+        var there = Path.Combine(work, "ноутбук");
+        var here = Path.Combine(work, "отримане", "Робота");
+        foreach (var (rel, size) in new[] { (Path.Combine("Робота", "план.docx"), 40_000), (Path.Combine("Робота", "Звіти", "звіт.xlsx"), 90_000), (Path.Combine("Фото", "ліс.jpg"), 700_000) })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(there, rel))!);
+            File.WriteAllBytes(Path.Combine(there, rel), new byte[size]);
+        }
+        new BackupEngine(repo, FileCache.InMemory(), new BackupProgress()) { Origin = other }
+            .Run([new() { Name = "Робота", Path = Path.Combine(there, "Робота") }, new() { Name = "Фото", Path = Path.Combine(there, "Фото") }]);
+        var received = session.UpdateSettings(s => s.Receive.Add(other, "Робота", here, []));
+        var got = session.Receive(new BackupProgress(), CancellationToken.None);
+        Assert(got is [{ Result: { Ok: true, Created: 2 } }] && File.Exists(Path.Combine(here, "Звіти", "звіт.xlsx")), "теку іншого ПК не отримано");
+        Assert(session.Receive(new BackupProgress(), CancellationToken.None, scheduled: true).Count == 0, "за розкладом та сама версія не має отримуватись удруге");
+        Assert(session.Local.LastRunUtc is null, "отримання не має підміняти на «Головній» підсумок бекапу");
+        void Hold(string why)
+        {
+            var path = LocalState.ReceiveStatePath(repo.Config.RepoId, received);
+            var st = Core.Receive.ReceiveState.Load(path);
+            (st.Hold, st.LastOk, st.LastSummary) = (why, why.Length == 0, why.Length == 0 ? "нових 2, оновлено 0" : "зупинено: " + why);
+            st.Save(path);
+        }
         var single = Path.Combine(work, "кошторис.xlsx");
         File.WriteAllBytes(single, new byte[30_000]);
         session.UpdateSettings(s => s.Sources = [new() { Name = "Документи", Path = data }, new() { Name = "Проєкт", Path = work, Profile = SourceProfile.Code, ExtraExcludes = ["vendor/winapi*"] },
@@ -112,6 +135,19 @@ internal static class UiRender
             steps.Enqueue(() => Main().ExpandFirst());
             Wait(1);
             Shot("3-відновити");
+            steps.Enqueue(() => Main().Go(PageId.Receive));
+            Shot("3б-з-іншого-ПК");
+            steps.Enqueue(() => { Hold("на комп'ютері НОУТБУК змінилося 1 840 з 2 012 файлів"); Main().Go(PageId.Receive); });
+            Shot("3б-зупинено");
+            steps.Enqueue(() => { Main().Go(PageId.Home); Main().RefreshOverview(); });
+            Shot("1-головна-отримання-зупинено");
+            steps.Enqueue(() =>
+            {
+                Hold("");
+                var f = new ReceiveForm([new(other, "Робота", 2, 130_000, DateTime.UtcNow), new(other, "Фото", 14_210, 38_000_000_000, DateTime.UtcNow)], session.Settings.Receive.Items);
+                f.Shown += (_, _) => f.CheckFirst();
+                Render(f, Path.Combine(to, "3б-вибір-теки.png"));
+            });
             foreach (var (page, name) in new[] { (PageId.Settings, "4-налаштування"), (PageId.About, "7-про-програму") })
             {
                 steps.Enqueue(() => Main().Go(page));

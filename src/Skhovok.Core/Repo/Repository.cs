@@ -23,6 +23,9 @@ public sealed class Repository : IDisposable
     /// <summary>Усі відомі блоки: id → де лежить. Заповнюється з індексних файлів.</summary>
     public ConcurrentDictionary<ChunkId, BlobLocation> Index { get; } = new();
 
+    /// <summary>Чиї вже прочитані знімки (див. <see cref="Origins"/>).</summary>
+    internal ConcurrentDictionary<string, Origin> KnownOrigins { get; } = new(StringComparer.Ordinal);
+
     /// <summary>Те саме сховище, що й <see cref="Storage"/>, з обліком SHA-256/MD5 кожного записаного файлу.</summary>
     public ChecksummedStorage Checksums { get; }
 

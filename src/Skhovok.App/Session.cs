@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Skhovok.Core.Backup;
 using Skhovok.Core.Maintenance;
+using Skhovok.Core.Receive;
 using Skhovok.Core.Repo;
 using Skhovok.Core.Restore;
 using Skhovok.Core.Settings;
@@ -33,6 +34,9 @@ public sealed class LocalState
     public Dictionary<string, DateTime> LastRepackUtc { get; set; } = [];
     /// <summary>Коли востаннє оновлено другу копію (ключ — RepoId).</summary>
     public Dictionary<string, DateTime> LastMirrorUtc { get; set; } = [];
+    /// <summary>Коли востаннє без помилок перевірено теки з інших ПК (ключ — RepoPath: питаємо до відкриття сховища).</summary>
+    public Dictionary<string, DateTime> LastReceiveUtc { get; set; } = [];
+    public DateTime? LastReceive() => LastReceiveUtc.TryGetValue(RepoPath, out var t) ? t : null;
     /// <summary>Коли востаннє показано сповіщення кожного виду — щоб не сипати ними кожні 2 години.</summary>
     public Dictionary<string, DateTime> LastNotifyUtc { get; set; } = [];
 
@@ -88,6 +92,7 @@ public sealed class LocalState
         StateMerge.Latest(LastRepackUtc, d.LastRepackUtc);
         StateMerge.Latest(LastMirrorUtc, d.LastMirrorUtc);
         StateMerge.Latest(LastNotifyUtc, d.LastNotifyUtc);
+        StateMerge.Latest(LastReceiveUtc, d.LastReceiveUtc);
         StateMerge.Removable(GuardAlerts, d.GuardAlerts, _seenGuards, a => a.TimeUtc);
         // RepoPath і RememberKey міняє лише людина у вікні — лишаються наші.
     }
@@ -205,6 +210,9 @@ public sealed class LocalState
     }
 
     public static string CachePath(string repoId) => Path.Combine(Dir, repoId, "files.cache");
+    public static string OriginsPath(string repoId) => Path.Combine(Dir, repoId, "origins.json");
+    public static string ReceiveStatePath(string repoId, ReceiveItem i) => Path.Combine(Dir, repoId, "receive",
+        Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{i.Host}|{i.User}|{i.Path}".ToUpperInvariant() + "|" + i.Source)))[..16] + ".json");
 }
 
 /// <summary>Підозра на шифрувальник: яка версія, від якої порівнювали і що змінилось.</summary>
@@ -254,6 +262,12 @@ public static class Log
     }
 }
 
+/// <summary>Зі сховищем уже працює інший процес Сховка. Для запуску за розкладом це не збій: наступного разу.</summary>
+public sealed class BusyException(string message) : InvalidOperationException(message);
+
+/// <summary>Що вийшло з однією текою: результат, або чому не вдалося, або нового немає.</summary>
+public sealed record ReceiveOutcome(ReceiveItem Item, ReceiveResult? Result, string? Problem);
+
 /// <summary>Відкрите сховище + налаштування. Усі операції — тут, і GUI, і режим командного рядка кличуть їх однаково.</summary>
 public sealed class Session : IDisposable
 {
@@ -269,6 +283,38 @@ public sealed class Session : IDisposable
         Repo = repo;
         // Один ПК — одна операція зі сховищем одночасно (GUI і запуск за розкладом не заважають одне одному).
         _mutex = new Mutex(false, @"Local\Skhovok-" + repo.Config.RepoId);
+        RecallOrigins();
+    }
+
+    // Чия версія — видно лише всередині знімка, а він у хмарі. Раз прочитане пам'ятаємо на диску.
+    private int _originsSaved;
+
+    void RecallOrigins()
+    {
+        var path = LocalState.OriginsPath(Id);
+        try
+        {
+            if (File.Exists(path)) Origins.Recall(Repo, JsonSerializer.Deserialize<Dictionary<string, Origin>>(File.ReadAllBytes(path)) ?? []);
+        }
+        catch (Exception ex) when (ex is JsonException or IOException) { Log.Write("origins.json не прочитано, дізнаюся зі знімків: " + ex.Message); }
+        _originsSaved = Origins.Known(Repo).Count;
+    }
+
+    /// <summary>Записати, які версії чиї, якщо дізналися нове.</summary>
+    public void SaveOrigins()
+    {
+        var known = Origins.Known(Repo);
+        if (known.Count == _originsSaved) return;
+        try
+        {
+            var path = LocalState.OriginsPath(Id);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var tmp = path + ".tmp-" + Environment.ProcessId;
+            File.WriteAllBytes(tmp, JsonSerializer.SerializeToUtf8Bytes(known));
+            File.Move(tmp, path, overwrite: true);
+            _originsSaved = known.Count;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Log.Write("origins.json не записано (дізнаємось наступного разу): " + ex.Message); }
     }
 
     public static Session Start(LocalState local, Repository repo, bool rememberKey)
@@ -281,7 +327,7 @@ public sealed class Session : IDisposable
         local.Save();
         // Файлу немає (або пошкоджений) — список тек із зашифрованої копії в сховищі, інакше початковий.
         var (_, settings, stamp) = LocalState.EditSettings(_ => true,
-            () => LoadSettingsFromRepo(repo) ?? AppSettings.CreateDefault(Path.Combine(LocalState.Dir, "default-sources.json")));
+            () => SettingsVault.Load(repo, Origin.Here) ?? AppSettings.CreateDefault(Path.Combine(LocalState.Dir, "default-sources.json")));
         return new Session(local, settings, repo) { _settingsStamp = stamp };
     }
 
@@ -359,23 +405,6 @@ public sealed class Session : IDisposable
         return added;
     }
 
-    /// <summary>Налаштування зберігаються і в сховищі (зашифровано) — на новому ПК список тек підтягнеться сам.</summary>
-    void SaveSettingsToRepo()
-    {
-        var name = RepoPaths.NewTimedName(DateTime.UtcNow);
-        Repo.Storage.WriteAll(RepoPaths.SettingsFile(name), Repo.SealObject(Core.Crypto.BlobKind.Settings, name, Settings.Serialize()));
-        var all = Repo.Storage.List(RepoPaths.Settings).Where(f => f.EndsWith(".set")).Order(StringComparer.Ordinal).ToList();
-        foreach (var old in all.Take(Math.Max(0, all.Count - 5))) Repo.Storage.Delete($"{RepoPaths.Settings}/{old}");
-    }
-
-    static AppSettings? LoadSettingsFromRepo(Repository repo)
-    {
-        var last = repo.Storage.List(RepoPaths.Settings).Where(f => f.EndsWith(".set")).Order(StringComparer.Ordinal).LastOrDefault();
-        if (last is null) return null;
-        var name = last[..^4];
-        return AppSettings.Parse(repo.OpenObject(Core.Crypto.BlobKind.Settings, name, repo.Storage.ReadAll(RepoPaths.SettingsFile(name))));
-    }
-
     /// <summary>Поклади поруч з даними саму програму: після загибелі ПК її не треба шукати.</summary>
     void CopyProgramToRepo(BackupProgress p)
     {
@@ -395,13 +424,13 @@ public sealed class Session : IDisposable
         bool taken;
         try { taken = _mutex.WaitOne(TimeSpan.FromSeconds(2)); }
         catch (AbandonedMutexException) { taken = true; }
-        if (!taken) throw new InvalidOperationException($"Зараз уже йде інша операція зі сховищем (можливо, бекап за розкладом). «{what}» — пізніше.");
+        if (!taken) throw new BusyException($"Зараз уже йде інша операція зі сховищем (можливо, бекап за розкладом). «{what}» — пізніше.");
         try
         {
             Local.Sync(); // підозри на шифрувальник і дати, записані бекапом за розкладом, поки вікно було відкрите
             return action();
         }
-        finally { _mutex.ReleaseMutex(); }
+        finally { _mutex.ReleaseMutex(); SaveOrigins(); }
     }
 
     /// <summary>Повну перевірку доведено до кінця (знайдені проблеми — у журналі; повторювати щодня не треба).</summary>
@@ -439,11 +468,12 @@ public sealed class Session : IDisposable
         }
     }
 
+    /// <summary>Попередня версія ЦЬОГО ПК: з чужою порівнювати не можна — там інші теки, і сторож бачив би масову зміну.</summary>
     Snapshot? LoadLatestSnapshot(BackupProgress p)
     {
         try
         {
-            var last = Snapshot.List(Repo).LastOrDefault();
+            var last = Origins.LatestOf(Repo, Origin.Here);
             return last is null ? null : Snapshot.Load(Repo, last);
         }
         catch (Exception ex) when (ex is IOException or Core.Crypto.TamperedException or InvalidDataException)
@@ -473,10 +503,19 @@ public sealed class Session : IDisposable
                 var previous = LoadLatestSnapshot(p);
                 var cache = FileCache.Load(LocalState.CachePath(Id));
                 var verify = scheduled && Settings.Schedule.VerifyHashes;
-                var snap = new BackupEngine(Repo, cache, p) { VerifyHashes = verify }.Run(Settings.Sources, Settings.Threads, ct);
+                var engine = new BackupEngine(Repo, cache, p) { VerifyHashes = verify };
+                Snapshot snap;
+                try { snap = engine.Run(Settings.Sources, Settings.Threads, ct); }
+                catch (VaultChangedException ex)
+                {
+                    // Індекс уже перечитано; другий прохід довантажить лише те, що зникло.
+                    p.Info(ex.Message + " Повторюю.");
+                    Log.Write("Бекап: " + ex.Message + " Повторюю.");
+                    snap = engine.Run(Settings.Sources, Settings.Threads, ct);
+                }
                 Local.LastBackupOkUtc[Local.RepoPath] = snap.TimeUtc; // знімок є — прострочки немає (помилки окремих файлів — у журналі)
                 Local.Save();
-                SaveSettingsToRepo();
+                SettingsVault.Save(Repo, Settings, Origin.Here); // на новому ПК список тек підтягнеться сам
                 try { CopyProgramToRepo(p); }
                 catch (IOException ex) { p.Info("Не вдалося скопіювати програму в сховище: " + ex.Message); Log.Write("Копія програми: " + ex.Message); }
                 Repo.Checksums.Flush(); // налаштування і копія програми — теж у SHA256SUMS
@@ -553,6 +592,81 @@ public sealed class Session : IDisposable
             var r = new RestoreEngine(Repo, p).Run(snap, target, filter, mode, 0, ct);
             Remember("Відновлення", r.Ok, $"{snap.Name} → {target}: файлів {r.Files:N0}, пропущено {r.Skipped:N0}, помилок {r.Errors.Count}");
             return r;
+        });
+
+    // ── теки з інших ПК ──
+
+    public ReceiveState ReceiveStatus(ReceiveItem i) => ReceiveState.Load(LocalState.ReceiveStatePath(Id, i), withFiles: false);
+
+    /// <summary>Теки, отримання яких зупинив сторож і чекає на людину.</summary>
+    public List<(ReceiveItem Item, ReceiveState State)> HeldReceives() =>
+        Settings.Receive.Items.Where(i => i.Enabled).Select(i => (i, ReceiveStatus(i))).Where(x => x.Item2.Hold.Length > 0).ToList();
+
+    /// <summary>Службові теки, у які не можна ні отримувати, ні додавати їх у бекап через агента.</summary>
+    public static IEnumerable<string> ServiceFolders(LocalState local)
+    {
+        yield return LocalState.Dir;
+        if (local.RepoPath.Length > 0 && !StorageLocation.IsDrive(local.RepoPath)) yield return local.RepoPath;
+    }
+
+    /// <summary>
+    /// Забрати нове з тек інших ПК (див. <see cref="ReceiveEngine"/>). Збій однієї теки не заважає решті.
+    /// За розкладом версія, яку вже отримано або зупинив сторож, пропускається — у списку її немає.
+    /// </summary>
+    /// <param name="allowMass">Теки, для яких людина дозволила масову заміну.</param>
+    public List<ReceiveOutcome> Receive(BackupProgress p, CancellationToken ct, bool scheduled = false, IReadOnlyCollection<ReceiveItem>? allowMass = null) =>
+        Exclusive("Отримання тек", () =>
+        {
+            p.Phase = "Шукаю нове з інших комп'ютерів";
+            Repo.ReloadIndex();
+            var done = new List<ReceiveOutcome>();
+            foreach (var item in Settings.Receive.Items.Where(i => i.Enabled))
+            {
+                ct.ThrowIfCancellationRequested();
+                var path = LocalState.ReceiveStatePath(Id, item);
+                var what = $"Отримання «{item.Source}» з {item.Origin.Title} → {item.Path}";
+                var state = ReceiveState.Load(path, Log.Write);
+                bool touched = true;
+                try
+                {
+                    var latest = Origins.LatestOf(Repo, item.Origin)
+                        ?? throw new InvalidOperationException($"У сховищі немає копій комп'ютера {item.Origin.Title}.");
+                    if (scheduled && (state.Snapshot == latest || state.HeldSnapshot == latest)) { touched = false; continue; }
+                    var r = new ReceiveEngine(Repo, p).Run(Snapshot.Load(Repo, latest), item.Source, item.Path, state, Settings.Guard,
+                        allowMass?.Contains(item) == true, ct);
+                    (state.HeldSnapshot, state.Hold) = r.Hold is null ? ("", "") : (latest, r.Hold);
+                    if (r.Ok) state.Snapshot = latest;
+                    state.LastSummary = r.Hold is not null ? "зупинено: " + r.Hold
+                        : $"нових {r.Created:N0}, оновлено {r.Updated:N0}" + (r.Beside > 0 ? $", поруч зі зміненими тут {r.Beside:N0}" : "") +
+                          (r.Errors.Count > 0 ? $", не вдалося {r.Errors.Count:N0}" : "");
+                    state.LastOk = r.Ok;
+                    done.Add(new(item, r, null));
+                    foreach (var e in r.Errors.Take(200)) Log.Write($"   помилка: {e.Path}: {e.Message}");
+                }
+                catch (OperationCanceledException) { (state.LastOk, state.LastSummary) = (false, "зупинено вами, продовжиться наступного разу"); throw; }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or HttpRequestException
+                                               or Core.Crypto.TamperedException or InvalidDataException)
+                {
+                    (state.LastOk, state.LastSummary) = (false, ex.Message);
+                    done.Add(new(item, null, ex.Message));
+                    p.Info("ПОМИЛКА: " + what + ": " + ex.Message);
+                }
+                finally
+                {
+                    if (touched)
+                    {
+                        state.LastUtc = DateTime.UtcNow;
+                        state.Save(path); // і після зупинки: уже отримане не завантажується вдруге
+                        Log.Write($"{what}: {(state.LastOk ? "OK" : "НЕ ВСЕ")} — {state.LastSummary}");
+                    }
+                }
+            }
+            if (done.All(d => d.Problem is null && d.Result!.Errors.Count == 0))
+            {
+                Local.LastReceiveUtc[Local.RepoPath] = DateTime.UtcNow;
+                Local.Save();
+            }
+            return done;
         });
 
     public CheckResult Check(bool full, BackupProgress p, CancellationToken ct) =>
