@@ -660,9 +660,9 @@ internal sealed partial class MainForm
         }
         catch (Exception ex) when (ex is IOException or HttpRequestException) { Log.Write("Чиї версії — не дізнались: " + ex.Message); return; }
         if (IsDisposed) return;
-        var several = whose.Values.Where(o => o is not null).Distinct().Count() > 1;
+        var several = whose.Values.Where(o => o is not null && !o.Equals(Origins.Gone)).Distinct().Count() > 1;
         foreach (ListViewItem i in _snapList.Items)
-            if (whose.TryGetValue((string)i.Tag!, out var o)) i.SubItems[3].Text = o is null ? "?" : o.Equals(Origin.Here) ? "цей" : o.Host;
+            if (whose.TryGetValue((string)i.Tag!, out var o)) i.SubItems[3].Text = o is null || o.Equals(Origins.Gone) ? "?" : o.Equals(Origin.Here) ? "цей" : o.Host;
         ShowOriginColumn(several);
     }
 

@@ -53,11 +53,28 @@ public sealed class FolderStorage : IStorage
     public bool Exists(string path) => File.Exists(Full(path));
     public long Size(string path) => new FileInfo(Full(path)).Length;
     public DateTime ModifiedUtc(string path) => File.GetLastWriteTimeUtc(Full(path));
-    public byte[] ReadAll(string path) => File.ReadAllBytes(Full(path));
+    public byte[] ReadAll(string path) => WhenFree(() => File.ReadAllBytes(Full(path)));
+
+    /// <summary>
+    /// Файл на мить може бути зайнятий: його читає інший ПК у спільній теці, антивірус або синхронізація — і Windows тоді
+    /// відмовляє в заміні чи видаленні («Access to the path is denied»). Це минає за частки секунди, тож пробуємо ще.
+    /// Справжня заборона доступу за кілька секунд нікуди не дінеться і піде вище як помилка.
+    /// </summary>
+    private static T WhenFree<T>(Func<T> action)
+    {
+        for (int wait = 50; ; wait *= 2)
+        {
+            try { return action(); }
+            catch (Exception ex) when (wait <= 3200 && IsBusy(ex)) { Thread.Sleep(wait); } // разом до 6,4 с
+        }
+    }
+
+    // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION; «немає файлу» чи «вже існує» — не «зайнято», їх не повторюємо.
+    private static bool IsBusy(Exception ex) => ex is UnauthorizedAccessException || (ex is IOException && (ex.HResult & 0xFFFF) is 32 or 33);
 
     public byte[] ReadRange(string path, long offset, int length)
     {
-        using var fs = new FileStream(Full(path), FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, FileOptions.RandomAccess);
+        using var fs = WhenFree(() => new FileStream(Full(path), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 1 << 16, FileOptions.RandomAccess));
         fs.Position = offset;
         var buf = new byte[length];
         fs.ReadExactly(buf);
@@ -76,7 +93,7 @@ public sealed class FolderStorage : IStorage
                 fs.Write(data);
                 fs.Flush(true);
             }
-            File.Move(tmp, full, overwrite);
+            WhenFree(() => { File.Move(tmp, full, overwrite); return true; });
         }
         catch
         {
@@ -92,7 +109,7 @@ public sealed class FolderStorage : IStorage
     public void Delete(string path)
     {
         var full = Full(path);
-        if (File.Exists(full)) File.Delete(full);
+        WhenFree(() => { if (File.Exists(full)) File.Delete(full); return true; });
     }
 
     public IReadOnlyList<string> List(string dir, bool recursive = false)

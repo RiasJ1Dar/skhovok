@@ -338,7 +338,8 @@ public sealed class PruneEngine(Repository repo, BackupProgress progress)
         foreach (var n in keep)
         {
             ct.ThrowIfCancellationRequested();
-            foreach (var e in Snapshot.Load(repo, n).Entries) live.UnionWith(e.Chunks);
+            try { foreach (var e in Snapshot.Load(repo, n).Entries) live.UnionWith(e.Chunks); }
+            catch (IOException) when (foreign.Contains(n) && repo.IsGone(RepoPaths.Snapshot(n))) { } // той ПК сам щойно прибрав свою стару версію
         }
 
         var packsOnDisk = repo.Storage.List(RepoPaths.Packs, recursive: true)

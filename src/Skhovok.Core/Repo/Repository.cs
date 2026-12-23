@@ -139,15 +139,32 @@ public sealed class Repository : IDisposable
 
     public void ReloadIndex()
     {
-        Index.Clear();
-        Checksums.Reload();
-        var files = Storage.List(RepoPaths.Index).Where(f => f.EndsWith(".idx")).ToList();
-        foreach (var file in files)
+        for (int attempt = 1; ; attempt++)
         {
-            var id = Path.GetFileNameWithoutExtension(file);
-            foreach (var (cid, loc) in IndexFile.Read(this, id)) Index[cid] = loc;
+            Index.Clear();
+            Checksums.Reload();
+            var files = Storage.List(RepoPaths.Index).Where(f => f.EndsWith(".idx")).ToList();
+            string? reading = null;
+            try
+            {
+                foreach (var file in files)
+                {
+                    var id = Path.GetFileNameWithoutExtension(reading = file);
+                    foreach (var (cid, loc) in IndexFile.Read(this, id)) Index[cid] = loc;
+                }
+            }
+            // Чистка на іншому ПК саме замінила старі індексні файли новим: читаємо все заново, а не падаємо.
+            catch (IOException) when (attempt < 6 && IsGone($"{RepoPaths.Index}/{reading}")) { continue; }
+            LoadedIndexFiles = files;
+            return;
         }
-        LoadedIndexFiles = files;
+    }
+
+    /// <summary>Файл, який щойно був у переліку, прибрав інший ПК (а не збій мережі чи диска).</summary>
+    internal bool IsGone(string path)
+    {
+        Storage.Refresh();
+        return !Storage.Exists(path);
     }
 
     // ───────────── зашифровані об'єкти ─────────────

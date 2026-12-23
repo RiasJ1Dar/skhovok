@@ -13,7 +13,7 @@ namespace Skhovok.Checks;
 public static class ReceiveChecks
 {
     static readonly Argon2Settings FastArgon = new(8 * 1024, 1, 1, Primitives.Random(32));
-    static readonly Origin Desk = new("СТАЦІОНАР", "Віктор"), Laptop = new("НОУТБУК", "Віктор");
+    static readonly Origin Desk = new("СТАЦІОНАР", "Олена"), Laptop = new("НОУТБУК", "Олена");
     static readonly RetentionPolicy OnlyLast = new() { KeepLast = 1, KeepWeekly = 0 };
     static readonly GuardSetting Guard = new();
 
@@ -29,6 +29,8 @@ public static class ReceiveChecks
         yield return ("Отримання: масова заміна (шифрувальник на тому ПК) зупиняється, доки не дозволить людина", ReceiveGuard);
         yield return ("Отримання: зайнятий і «лише для читання» файл, тека замість файлу, зіпсований пакет", ReceiveTrouble);
         yield return ("Отримання: куди можна й куди не можна класти; коли пора", ReceiveTargets);
+        yield return ("Кілька ПК: індекс чи версію прибрав інший ПК саме під час читання — перечитуємо, а не падаємо", VanishedFilesAreTolerated);
+        yield return ("Спільна тека: файл сховища на мить зайнятий іншим ПК — запис, читання й видалення чекають", BusyFileIsRetried);
     }
 
     sealed class Two : IDisposable
@@ -99,7 +101,7 @@ public static class ReceiveChecks
         Assert.Equal(d1.Name, Origins.Previous(t.A, d2.Name)!, "попередня — того ж ПК");
         Assert.True(Origins.Previous(t.A, d1.Name) is null, "чужа версія — не попередня");
         Assert.Equal("СТАЦІОНАР|НОУТБУК", string.Join("|", Origins.All(t.A).Select(o => o.Origin.Host)), "перелік ПК");
-        Assert.True(new Origin("ноутбук", "віктор").Equals(Laptop), "регістр назви ПК не важить");
+        Assert.True(new Origin("ноутбук", "олена").Equals(Laptop), "регістр назви ПК не важить");
 
         new PruneEngine(t.A, new BackupProgress()) { Origin = Desk }.Run(OnlyLast);
         Assert.Equal(string.Join("|", new[] { l1.Name, d2.Name }.Order(StringComparer.Ordinal)), string.Join("|", Snapshot.List(t.A)), "прибрано лише свою стару");
@@ -333,6 +335,85 @@ public static class ReceiveChecks
         var bad = t.Receive();
         Assert.True(!bad.Ok && !File.Exists(Path.Combine(t.Here, "новий.txt")), "зіпсоване не з'являється на диску");
         Assert.True(!Directory.EnumerateFiles(t.Here, "*.skhovok-tmp", SearchOption.AllDirectories).Any(), "і тимчасових файлів немає");
+    }
+
+    /// <summary>Сховище, де файл зникає рівно тоді, коли його починають читати.</summary>
+    sealed class Vanishing(IStorage inner) : IStorage
+    {
+        public Func<string, bool>? OnRead;
+        public string Description => inner.Description;
+        public bool Exists(string p) => inner.Exists(p);
+        public long Size(string p) => inner.Size(p);
+        public DateTime ModifiedUtc(string p) => inner.ModifiedUtc(p);
+        public byte[] ReadAll(string p) { if (OnRead?.Invoke(p) == true) { OnRead = null; inner.Delete(p); } return inner.ReadAll(p); }
+        public byte[] ReadRange(string p, long o, int n) => inner.ReadRange(p, o, n);
+        public void WriteAll(string p, ReadOnlySpan<byte> d, bool overwrite = false) => inner.WriteAll(p, d, overwrite);
+        public void Delete(string p) => inner.Delete(p);
+        public IReadOnlyList<string> List(string d, bool recursive = false) => inner.List(d, recursive);
+    }
+
+    static void VanishedFilesAreTolerated()
+    {
+        var root = Directory.CreateTempSubdirectory("skhovok-gone-").FullName;
+        try
+        {
+            var data = Directory.CreateDirectory(Path.Combine(root, "дані")).FullName;
+            var st = new Vanishing(new FolderStorage(Path.Combine(root, "сховище")));
+            var (repo, _) = Repository.Create(st, "пароль для перевірки", FastArgon);
+            using (repo)
+            {
+                Snapshot Backup(Origin who, string text)
+                {
+                    File.WriteAllText(Path.Combine(data, "файл.txt"), text);
+                    return new BackupEngine(repo, FileCache.InMemory(), new BackupProgress()) { Origin = who }.Run([new() { Name = "Дані", Path = data }]);
+                }
+                var old = Backup(Laptop, "старе ноутбука");
+                var desk = Backup(Desk, "стаціонар");
+                Backup(Laptop, "нове ноутбука");
+
+                st.OnRead = p => p.StartsWith("index/", StringComparison.Ordinal);
+                repo.ReloadIndex();
+                Assert.True(st.OnRead is null && repo.LoadedIndexFiles.Count == 2, "індекс перечитано без зниклого файлу");
+
+                repo.KnownOrigins.Clear();
+                st.OnRead = p => p.Contains(old.Name, StringComparison.Ordinal);
+                new PruneEngine(repo, new BackupProgress()) { Origin = Desk }.Run(OnlyLast, allowRepack: false);
+                Assert.True(st.OnRead is null && Snapshot.List(repo).Contains(desk.Name), "зникла чужа версія не заважає чистці й не займає місця своєї");
+                Assert.Equal(1, Origins.All(repo).Count(x => x.Origin.Equals(Laptop)), "інші версії ноутбука видно");
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    static void BusyFileIsRetried()
+    {
+        var dir = Directory.CreateTempSubdirectory("skhovok-busy-").FullName;
+        try
+        {
+            var st = new FolderStorage(dir);
+            var file = Path.Combine(dir, "SHA256SUMS");
+            st.WriteAll("SHA256SUMS", "старе"u8);
+            // Інший ПК читає (share) або антивірус тримає виключно (None) — і за пів секунди відпускає.
+            void Busy(FileShare share, Action act)
+            {
+                var held = new FileStream(file, FileMode.Open, FileAccess.Read, share);
+                var free = Task.Run(() => { Thread.Sleep(500); held.Dispose(); });
+                try { act(); } finally { free.Wait(); }
+            }
+            Busy(FileShare.Read, () => st.WriteAll("SHA256SUMS", "нове"u8, overwrite: true));
+            Assert.Equal("нове", File.ReadAllText(file), "заміна дочекалась");
+            Busy(FileShare.None, () => Assert.Equal("нове", System.Text.Encoding.UTF8.GetString(st.ReadAll("SHA256SUMS")), "читання дочекалось"));
+            Busy(FileShare.Read, () => st.Delete("SHA256SUMS"));
+            Assert.True(!File.Exists(file), "видалення дочекалось");
+
+            // Наявний файл без дозволу на заміну — помилка одразу, без очікування, і без сміття.
+            st.WriteAll("пакет", "а"u8);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            Assert.Throws<IOException>(() => st.WriteAll("пакет", "б"u8), "наявне не замінюється мовчки");
+            Assert.True(sw.ElapsedMilliseconds < 1000, "«уже існує» не повторюємо");
+            Assert.Equal(1, Directory.GetFiles(dir).Length, "тимчасових файлів не лишилось");
+        }
+        finally { Directory.Delete(dir, true); }
     }
 
     static void ReceiveTargets()

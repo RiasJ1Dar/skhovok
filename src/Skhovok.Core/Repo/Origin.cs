@@ -23,12 +23,19 @@ public sealed record Origin(string Host, string User)
 /// </summary>
 public static class Origins
 {
-    /// <summary>null — знімок пошкоджений і не читається. Помилка мережі чи диска йде вище: «не знаю» — не «нічий».</summary>
+    /// <summary>Версію щойно прибрав її ПК. Не дорівнює жодному справжньому.</summary>
+    public static readonly Origin Gone = new("", "");
+
+    /// <summary>
+    /// null — знімок пошкоджений і не читається; <see cref="Gone"/> — його вже немає. Помилка мережі чи диска йде вище:
+    /// «не знаю» — не «нічий».
+    /// </summary>
     public static Origin? Of(Repository repo, string name)
     {
         if (repo.KnownOrigins.TryGetValue(name, out var o)) return o;
         try { return Snapshot.Load(repo, name).Origin; } // Load сам запам'ятовує, чий він
         catch (Exception ex) when (ex is Crypto.TamperedException or InvalidDataException) { return null; }
+        catch (IOException) when (repo.IsGone(RepoPaths.Snapshot(name))) { return Gone; }
     }
 
     /// <summary>Уже відоме — для збереження між запусками: інакше щоразу довелося б завантажувати всі знімки.</summary>
@@ -52,7 +59,7 @@ public static class Origins
     {
         var found = new List<(Origin Origin, string Latest)>();
         foreach (var n in Enumerable.Reverse(Snapshot.List(repo)))
-            if (Of(repo, n) is { } o && !found.Any(f => f.Origin.Equals(o))) found.Add((o, n));
+            if (Of(repo, n) is { } o && !o.Equals(Gone) && !found.Any(f => f.Origin.Equals(o))) found.Add((o, n));
         return found;
     }
 }
