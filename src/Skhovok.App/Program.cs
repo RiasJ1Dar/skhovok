@@ -6,7 +6,9 @@ namespace Skhovok.App;
 static class Program
 {
     [STAThread]
-    static int Main(string[] args)
+    static int Main(string[] args) => PackageEscape.Leave(Start(PackageEscape.Enter(args)));
+
+    static int Start(string[] args)
     {
         // Пробний запуск нової версії після підміни в Program Files: без вікна, без сховища — лише «я стартую».
         if (args.Length == 1 && args[0] == "--self-check")
@@ -17,7 +19,7 @@ static class Program
         }
         // MCP-сервер для агентів: stdio, жодного виводу в консоль поза протоколом.
         if (args.Length == 1 && args[0] == "mcp")
-            return McpCommand.Run();
+            return PackageEscape.Run(args) ?? McpCommand.Run();
         // Підміна файлів у Program Files — процесом з правами адміністратора (UAC), див. UpdateFlow.
         if (args.Length == 3 && args[0] == "update" && args[1] == "--apply-elevated")
             return UpdateFlow.ApplyElevated(args[2]);
@@ -29,6 +31,18 @@ static class Program
         {
             UpdateFlow.SignalStarted(args[1]);
             args = args[2..];
+        }
+        // Запущено з чужого застосунку-пакета (термінал чи агент у Claude): стан тут приватний, тож працюємо зовні.
+        if (args.Length > 0 && args[0] is "backup" or "check" or "restore" or "receive" or "gdrive" or "update")
+        {
+            if (PackageEscape.Host is not null) AttachConsole(-1);
+            if (PackageEscape.Run(args) is { } code) return code;
+            if (PackageEscape.Warning is { } warning)
+            {
+                Console.Error.WriteLine(warning);
+                // Бекап і отримання пішли б за чужим списком, а вхід у Google й оновлення лягли б у копію.
+                if (args[0] is not ("check" or "restore")) return 2;
+            }
         }
         if (args.Length > 0 && args[0] == "update")
         {
@@ -51,7 +65,11 @@ static class Program
         if (args.Length > 1 && args[0] == "hash" && args[1] != "--gui")
             return HashCommand.Run(args[1..]);
 
+        if (args.Length == 0 && PackageEscape.RunWindow(args)) return 0;
         ApplicationConfiguration.Initialize();
+        if (args.Length == 0 && PackageEscape.Warning is { } inside)
+            MessageBox.Show(inside + "\n\nВідкрийте Сховок з меню «Пуск».", "Сховок", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        if (args.Length == 0) PackageEscape.AdoptPrivateCopies(); // до читання налаштувань
         Theme.Apply((LocalState.LoadSettings() ?? new()).Appearance.Theme); // до першого вікна
         if (args.Length > 0 && args[0] == "hash")
         {
@@ -130,8 +148,10 @@ static class Program
                 Say($"Отримувати ще не час (востаннє — {local.LastReceive()?.ToLocalTime():dd.MM.yyyy HH:mm}).");
                 return 0;
             }
+            var adopted = args[0] == "backup" ? PackageEscape.AdoptPrivateCopies() : null; // до читання налаштувань сесією
             using var session = Session.TryResume(local)
                 ?? throw new InvalidOperationException("Сховище не налаштоване або ключ не збережено на цьому ПК. Відкрийте Сховок і увійдіть з галочкою «Пам'ятати ключ».");
+            if (adopted is not null) Say(adopted);
             var p = new BackupProgress();
             using var cts = new CancellationTokenSource();
             Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };

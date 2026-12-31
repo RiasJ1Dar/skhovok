@@ -27,7 +27,8 @@ internal static class McpCommand
 {
     public static int Run()
     {
-        Log.Write($"MCP-сервер запущено (версія {AppInfo.Version}).");
+        Log.Write($"MCP-сервер запущено (версія {AppInfo.Version})." + (PackageEscape.Warning is { } w ? " " + w : ""));
+        McpTools.Notice = PackageEscape.AdoptPrivateCopies();
         var tools = new McpServerPrimitiveCollection<McpServerTool>();
         foreach (var m in typeof(McpTools).GetMethods(BindingFlags.Public | BindingFlags.Static))
             if (m.GetCustomAttribute<McpServerToolAttribute>() is not null)
@@ -49,7 +50,11 @@ internal static class McpCommand
                 : next(ctx, ct));
         try
         {
-            var server = McpServer.Create(new StdioServerTransport(options, null), options);
+            // Запущено зовні пакета — потоки першого процесу, якого запустив агент.
+            ITransport transport = PackageEscape.Streams is { } s
+                ? new StreamServerTransport(s.In, s.Out, "skhovok", null)
+                : new StdioServerTransport(options, null);
+            var server = McpServer.Create(transport, options);
             try { server.RunAsync().GetAwaiter().GetResult(); }
             finally { server.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
             return 0;
@@ -77,6 +82,8 @@ internal static class McpTools
 {
     static readonly Lock Gate = new();
     static Session? _session;
+    /// <summary>Що сервер зробив при запуску і про що варто знати людині (показує status).</summary>
+    internal static string? Notice;
 
     internal static void Close()
     {
@@ -89,7 +96,17 @@ internal static class McpTools
         bool isError = false;
         lock (Gate)
         {
-            try { text = body(); }
+            try
+            {
+                // Стан приватний: «Додано» було б неправдою, а бекап пішов би за чужим списком.
+                if (PackageEscape.Warning is { } w)
+                {
+                    if (tool is "add_source" or "remove_source" or "backup")
+                        throw new InvalidOperationException(w + " Тому нічого не зроблено: хай людина зробить це у вікні Сховка.");
+                    text = body() + (tool is "status" or "sources" or "log" or "check" ? "\n⚠ " + w : "");
+                }
+                else text = body();
+            }
             catch (OperationCanceledException) { text = "Скасовано."; isError = true; }
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException
                                            or InvalidDataException or Core.Crypto.TamperedException or HttpRequestException)
@@ -264,6 +281,7 @@ internal static class McpTools
             : StorageLocation.IsDrive(local.RepoPath) ? "Google Drive, Мій диск/" + Core.Storage.GoogleDriveStorage.RootNameOf(local.RepoPath)
             : local.RepoPath;
         sb.AppendLine($"Сховок {AppInfo.Version}. Сховище: {where}.");
+        if (Notice is not null) sb.AppendLine(Notice);
         sb.AppendLine(local.LastRunUtc is { } t
             ? $"Остання операція: {local.LastRunKind}, {When(t)} — {(local.LastRunOk ? "успішно" : "З ПОМИЛКОЮ")}: {local.LastRunSummary}"
             : "Операцій ще не було.");
