@@ -91,7 +91,8 @@ static class PackageEscape
                 Environment.Exit(1);
             }
             var cp = int.Parse(args[2], CultureInfo.InvariantCulture);
-            var enc = cp == 65001 ? new UTF8Encoding(false) : CodePagesEncodingProvider.Instance.GetEncoding(cp) ?? Encoding.GetEncoding(cp);
+            var enc = cp is 0 or 65001 ? // 0 — консолі немає: .NET тоді теж пише UTF-8
+ new UTF8Encoding(false) : CodePagesEncodingProvider.Instance.GetEncoding(cp) ?? Encoding.GetEncoding(cp);
             Console.SetIn(new StreamReader(_bridge.In, enc));
             Console.SetOut(new StreamWriter(_bridge.Out, enc) { AutoFlush = true });
             Console.SetError(new StreamWriter(_bridge.Err, enc) { AutoFlush = true });
