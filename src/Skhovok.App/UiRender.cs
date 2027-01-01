@@ -130,7 +130,9 @@ internal static class UiRender
             Shot("1-головна-оновлення");
             steps.Enqueue(() => { Main().ShowUpdateOffer(null); Main().RefreshOverview(); Main().Go(PageId.Files); });
             Shot("2-файли");
-            steps.Enqueue(() => Main().Go(PageId.Restore));
+            steps.Enqueue(() => Main().ShowSourceDetails(true));
+            Shot("2-файли-докладно");
+            steps.Enqueue(() => { Main().ShowSourceDetails(false); Main().Go(PageId.Restore); });
             Wait(3);
             steps.Enqueue(() => Main().ExpandFirst());
             Wait(1);

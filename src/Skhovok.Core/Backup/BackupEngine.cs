@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.ExceptionServices;
 using Skhovok.Core.Crypto;
+using Skhovok.Core.Git;
 using Skhovok.Core.Repo;
 using Skhovok.Core.Settings;
 
@@ -25,7 +26,8 @@ public sealed class BackupProgress
 /// </summary>
 public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgress progress)
 {
-    private sealed record Item(SourceSetting Source, string FullPath, string RelPath, bool IsDir, long Size, DateTime Modified, DateTime Created, FileAttributes Attrs);
+    private sealed record Item(SourceSetting Source, string FullPath, string RelPath, bool IsDir, long Size, DateTime Modified, DateTime Created, FileAttributes Attrs,
+        bool Temporary = false);
 
     /// <summary>
     /// Перечитати й перехешувати КОЖЕН файл, а не вірити розміру й даті зміни з кешу.
@@ -34,8 +36,34 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
     public bool VerifyHashes { get; init; }
     /// <summary>Чий це бекап.</summary>
     public Origin Origin { get; init; } = Origin.Here;
+    /// <summary>Які адреси вважати GitHub (у перевірках — локальні теки).</summary>
+    public Func<string, bool> IsGitHub { get; init; } = GitHubUrl.IsGitHub;
+    /// <summary>Проєкти git, замість яких останній <see cref="Run"/> зберіг (або не зміг зберегти) посилання на GitHub.</summary>
+    public IReadOnlyList<GitLinkOutcome> GitLinks => _links;
+    private readonly List<GitLinkOutcome> _links = [];
+    private string? _temp;
 
     public Snapshot Run(IReadOnlyList<SourceSetting> sources, int threads = 0, CancellationToken ct = default)
+    {
+        _links.Clear();
+        try { return RunCore(sources, threads, ct); }
+        finally
+        {
+            if (_temp is not null) DeleteTemp(_temp);
+            _temp = null;
+        }
+    }
+
+    private const string TempPrefix = "skhovok-git-";
+
+    /// <summary>Там незашифровані коміти проєктів — лишати їх не можна.</summary>
+    private void DeleteTemp(string dir)
+    {
+        try { GitAssembler.ForceDelete(dir); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { progress.Info($"Не вдалося прибрати тимчасову теку {dir}: {ex.Message}"); }
+    }
+
+    private Snapshot RunCore(IReadOnlyList<SourceSetting> sources, int threads, CancellationToken ct)
     {
         var started = DateTime.UtcNow;
         if (cache.ResetReason is not null) progress.Info(cache.ResetReason);
@@ -93,7 +121,7 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
                     try
                     {
                         entries.Add(BackupFile(item, writer));
-                        seen[item.FullPath] = 0;
+                        if (!item.Temporary) seen[item.FullPath] = 0;
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FileChangedException)
                     {
@@ -196,14 +224,14 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
     {
         var excl = Exclusions.For(src);
         var root = new DirectoryInfo(src.Path);
-        var stack = new Stack<(DirectoryInfo Dir, string Rel)>();
-        stack.Push((root, src.Name));
+        var stack = new Stack<(DirectoryInfo Dir, string Rel, GitLinkOutcome? Project)>();
+        stack.Push((root, src.Name, null));
         items.Add(new Item(src, root.FullName, src.Name, true, 0, root.LastWriteTimeUtc, root.CreationTimeUtc, root.Attributes));
         var opts = new EnumerationOptions { RecurseSubdirectories = false, IgnoreInaccessible = false, AttributesToSkip = 0, ReturnSpecialDirectories = false };
         while (stack.Count > 0)
         {
             ct.ThrowIfCancellationRequested();
-            var (dir, rel) = stack.Pop();
+            var (dir, rel, project) = stack.Pop();
             FileSystemInfo[] children;
             try { children = dir.GetFileSystemInfos("*", opts); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -212,8 +240,12 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
                 Interlocked.Increment(ref progress.Errors);
                 continue;
             }
+            var atGit = src.GitHubLinks && children.Any(c => c.Name.Equals(".git", StringComparison.OrdinalIgnoreCase)) &&
+                        !excl.IsExcluded((rel + "/.git")[(src.Name.Length + 1)..], ".git");
+            if (atGit) project = LinkProject(src, dir, rel, items, ct);
             foreach (var fi in children)
             {
+                if (atGit && project is not null && fi.Name.Equals(".git", StringComparison.OrdinalIgnoreCase)) continue; // історія — на GitHub і в commits.pack
                 var childRel = rel + "/" + fi.Name;
                 var relInSource = childRel[(src.Name.Length + 1)..];
                 if (excl.IsExcluded(relInSource, fi.Name)) continue;
@@ -222,14 +254,88 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
                 if (fi is DirectoryInfo di)
                 {
                     items.Add(new Item(src, di.FullName, childRel, true, 0, di.LastWriteTimeUtc, di.CreationTimeUtc, di.Attributes));
-                    stack.Push((di, childRel));
+                    stack.Push((di, childRel, project));
                 }
                 else if (fi is FileInfo f)
                 {
+                    if (project?.TrySkip(childRel, f) == true) continue; // такий самий файл дасть GitHub
                     items.Add(new Item(src, f.FullName, childRel, false, f.Length, f.LastWriteTimeUtc, f.CreationTimeUtc, f.Attributes));
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Проєкт git у джерелі з галочкою «лише посилання». Підтверджено, що він є на GitHub, — дописує службову теку з адресою
+    /// й комітами, яких там немає, і повертає перелік файлів, які брати не треба. null — зберігати цілком (причина — в журналі).
+    /// </summary>
+    private GitLinkOutcome? LinkProject(SourceSetting src, DirectoryInfo dir, string rel, List<Item> items, CancellationToken ct)
+    {
+        progress.Phase = "Звірка з GitHub: " + rel;
+        if (_temp is null)
+        {
+            // Залишки бекапу, який обірвало (вимкнули ПК, вбили процес). Молодші за добу може ще вживати інший бекап.
+            foreach (var old in new DirectoryInfo(Path.GetTempPath()).EnumerateDirectories(TempPrefix + "*").Where(d => d.CreationTimeUtc < DateTime.UtcNow.AddDays(-1)))
+                DeleteTemp(old.FullName);
+            _temp = Directory.CreateTempSubdirectory(TempPrefix).FullName;
+        }
+        var g = GitProject.Analyze(dir.FullName, _temp, IsGitHub, ct);
+        progress.Phase = "Пошук файлів";
+        var outcome = new GitLinkOutcome(rel, g);
+        _links.Add(outcome);
+        if (g.Link is not { } link)
+        {
+            progress.Info($"Проєкт «{rel}» збережено цілком, без посилання на GitHub: {g.Reason}.");
+            return null;
+        }
+
+        // Змінене в теках, які профіль пропускає (bin, target…), збірка не відтворить: це файли самого проєкту.
+        // А виняток, який задала людина, сильніший — про нього скажемо під час збирання.
+        var own = new Exclusions(src.ExtraExcludes);
+        var all = Exclusions.For(src);
+        bool Hit(Exclusions ex, string path)
+        {
+            var parts = ((rel + "/")[(src.Name.Length + 1)..] + path).Split('/');
+            return Enumerable.Range(1, parts.Length).Any(n => ex.IsExcluded(string.Join('/', parts[..n]), parts[n - 1]));
+        }
+        var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in g.Modified.Order(StringComparer.Ordinal))
+        {
+            if (!Hit(all, path)) continue; // його знайде звичайний обхід
+            if (Hit(own, path)) { link.NotSaved.Add(path); continue; }
+            var f = new FileInfo(Path.Combine(dir.FullName, path));
+            if (!f.Exists) continue; // щойно видалили
+            for (var d = f.Directory; d is not null && d.FullName.Length > dir.FullName.TrimEnd('\\').Length && dirs.Add(d.FullName); d = d.Parent)
+            {
+                var inProject = Path.GetRelativePath(dir.FullName, d.FullName).Replace('\\', '/');
+                if (Hit(all, inProject)) items.Add(new Item(src, d.FullName, rel + "/" + inProject, true, 0, d.LastWriteTimeUtc, d.CreationTimeUtc, d.Attributes));
+            }
+            items.Add(new Item(src, f.FullName, rel + "/" + path, false, f.Length, f.LastWriteTimeUtc, f.CreationTimeUtc, f.Attributes));
+        }
+
+        // Службова тека.
+        var work = Directory.CreateDirectory(Path.Combine(_temp, Guid.NewGuid().ToString("N")));
+        var service = rel + "/" + GitLink.Folder;
+        var now = DateTime.UtcNow;
+        void Dir(string path) => items.Add(new Item(src, work.FullName, path, true, 0, now, now, FileAttributes.Directory));
+        void Put(string name, string file)
+        {
+            var f = new FileInfo(file);
+            items.Add(new Item(src, f.FullName, service + "/" + name, false, f.Length, f.LastWriteTimeUtc, f.CreationTimeUtc, FileAttributes.Normal, Temporary: true));
+        }
+        string Write(string name, byte[] data) { var p = Path.Combine(work.FullName, name); File.WriteAllBytes(p, data); return p; }
+        Dir(service);
+        Put(GitLink.FileName, Write(GitLink.FileName, link.Serialize()));
+        Put(GitLink.ReadmeName, Write(GitLink.ReadmeName, [.. System.Text.Encoding.UTF8.GetPreamble(), .. System.Text.Encoding.UTF8.GetBytes(link.Readme())]));
+        if (g.PackFile is not null) Put(GitLink.PackName, g.PackFile);
+        var hooks = g.Hooks().ToList();
+        if (hooks.Count > 0) Dir(service + "/" + GitLink.HooksName);
+        foreach (var h in hooks) Put(GitLink.HooksName + "/" + Path.GetFileName(h), h);
+
+        progress.Info($"Проєкт «{rel}» є на GitHub ({link.Url}, {link.HeadTitle}): збережено посилання" +
+                      (link.UnpublishedCommits > 0 ? $", комітів поза GitHub — {link.UnpublishedCommits}" : "") +
+                      $", змінених файлів — {g.Modified.Count}" + (link.NotSaved.Count > 0 ? $", із них пропущено через винятки — {link.NotSaved.Count}" : "") + ".");
+        return outcome;
     }
 
     private SnapshotEntry BackupFile(Item item, PackWriter writer)
@@ -258,7 +364,7 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
                         progress.Info($"Вміст змінився без зміни дати (новий хеш, збережено нову версію): {item.RelPath}");
                     }
                 }
-                cache.Set(item.FullPath, new FileCache.Entry(size, modified.Ticks, hash, chunks));
+                if (!item.Temporary) cache.Set(item.FullPath, new FileCache.Entry(size, modified.Ticks, hash, chunks));
                 return Entry(item with { Size = size, Modified = modified }, hash, chunks);
             }
             catch (FileChangedException) when (attempt < 3)
@@ -302,6 +408,27 @@ public sealed class BackupEngine(Repository repo, FileCache cache, BackupProgres
         Type = EntryType.File, Path = i.RelPath, Size = i.Size, ModifiedUtc = i.Modified, CreatedUtc = i.Created,
         Attributes = i.Attrs, Kupyna512 = hash, Chunks = chunks,
     };
+}
+
+/// <summary>Що вийшло з проєктом git у джерелі «лише посилання на GitHub».</summary>
+public sealed class GitLinkOutcome(string path, GitProject project)
+{
+    /// <summary>Тека проєкту у версії: «Назва джерела/підтека».</summary>
+    public string Path => path;
+    public GitProject Project => project;
+    public bool Linked => project.Link is not null;
+    /// <summary>Файли, яких немає у версії, бо їх дасть GitHub. Шляхи — як у версії.</summary>
+    public HashSet<string> Skipped { get; } = new(StringComparer.Ordinal);
+    public long SkippedBytes { get; private set; }
+
+    internal bool TrySkip(string entryPath, FileInfo file)
+    {
+        if (!project.Clean.Contains(entryPath[(path.Length + 1)..])) return false;
+        if (file.LastWriteTimeUtc > project.StartedUtc.AddSeconds(-2)) return false; // змінили, поки ми питали git
+        Skipped.Add(entryPath);
+        SkippedBytes += file.Length;
+        return true;
+    }
 }
 
 public sealed class FileChangedException(string message) : IOException(message);

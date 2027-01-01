@@ -56,9 +56,11 @@ public static partial class AgentDiscovery
             "MCP-сервери і проєкти; може містити ключі — у сховищі він зашифрований");
         Add(GroupClaude, "Правила агентів", Path.Combine(home, "AGENTS.md"), SourceProfile.Documents, [], true, "спільні правила для агентів");
         Add(GroupCodex, "Codex", codex, SourceProfile.Agent, [], true, "розмови, пам'ять, скіли, налаштування");
-        Add(GroupOther, "Grok", grok, SourceProfile.Agent, ["bin", "downloads", "bundled", "marketplace-cache", "logs"], false, "розмови і пам'ять Grok");
-        Add(GroupOther, "Gemini", gemini, SourceProfile.Agent, [], false, "Gemini / Antigravity");
-        var agentHomes = new[] { claude, codex, grok, gemini };
+        Add(GroupOther, "Grok", grok, SourceProfile.Agent, ["/bin", "/downloads", "/bundled", "/vendor", "/installed-plugins", "/marketplace-cache", "/logs"], true, "розмови, пам'ять, скіли, налаштування");
+        Add(GroupOther, "Gemini", gemini, SourceProfile.Agent, [], true, "Gemini / Antigravity: розмови, пам'ять, скіли");
+        var shared = Path.Combine(home, ".agents");
+        Add(GroupOther, "Скіли агентів", shared, SourceProfile.Agent, [], true, "спільні скіли Codex та інших агентів");
+        var agentHomes = new[] { claude, codex, grok, gemini, shared };
 
         // ── Obsidian ── сховища з його власного списку
         foreach (var vault in ObsidianVaults(appData))

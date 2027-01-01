@@ -101,7 +101,7 @@ internal static class McpTools
                 // Стан приватний: «Додано» було б неправдою, а бекап пішов би за чужим списком.
                 if (PackageEscape.Warning is { } w)
                 {
-                    if (tool is "add_source" or "remove_source" or "backup")
+                    if (tool is "add_source" or "update_source" or "remove_source" or "backup")
                         throw new InvalidOperationException(w + " Тому нічого не зроблено: хай людина зробить це у вікні Сховка.");
                     text = body() + (tool is "status" or "sources" or "log" or "check" ? "\n⚠ " + w : "");
                 }
@@ -216,8 +216,26 @@ internal static class McpTools
     public static CallToolResult AddSource(
         [Description("Повний шлях до теки або файлу.")] string path,
         [Description("Назва теки у версіях; типово — ім'я теки.")] string? name = null,
-        [Description("documents | code | agent.")] string profile = "documents") =>
-        Run("add_source", () => AddSourceText(path, Clean(name), Clean(profile)));
+        [Description("documents | code | agent.")] string profile = "documents",
+        [Description(ExcludesArg)] string[]? excludes = null,
+        [Description(GitHubArg)] bool github = false) =>
+        Run("add_source", () => AddSourceText(path, Clean(name), Clean(profile), excludes, github));
+
+    const string ExcludesArg = "Винятки: ім'я файлу чи теки («*.iso», «artifacts») або шлях від теки джерела («vendor/big*»).";
+    const string GitHubArg = "true — проєкти git, які є на GitHub, зберігати посиланням: адреса, коміти поза GitHub, змінені файли й файли поза git; " +
+                             "решту дасть GitHub. Чи є проєкт на GitHub, звіряється під час кожного бекапу; за будь-якого сумніву він зберігається цілком (причина — в log).";
+
+    [McpServerTool(Name = "update_source", Title = "Змінити джерело", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false)]
+    [Description("Змінити теку, яка вже є в «Моїх файлах», не прибираючи її: винятки, профіль, увімкнено чи ні, посилання на GitHub. Чого не вказано — не змінюється. Виняток прибирає файли з нових версій, тож лише на прохання людини. Діє з наступного бекапу.")]
+    public static CallToolResult UpdateSource(
+        [Description("Шлях або назва зі списку sources.")] string source,
+        [Description("Додати винятки до наявних. " + ExcludesArg)] string[]? add_excludes = null,
+        [Description("Прибрати ці винятки (як їх показує sources).")] string[]? remove_excludes = null,
+        [Description("Замінити весь список винятків; [] — прибрати всі. Не разом з add_excludes і remove_excludes.")] string[]? excludes = null,
+        [Description("documents | code | agent.")] string? profile = null,
+        [Description("false — не зберігати цю теку, лишивши її в списку.")] bool? enabled = null,
+        [Description(GitHubArg)] bool? github = null) =>
+        Run("update_source", () => UpdateSourceText(source, excludes, add_excludes, remove_excludes, Clean(profile), enabled, github));
 
     [McpServerTool(Name = "remove_source", Title = "Прибрати з бекапу", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false)]
     [Description("Прибрати теку чи файл з «Моїх файлів»: нові бекапи її більше не міститимуть (самі файли й уже зроблені версії не чіпаються; автопошук не поверне). Лише на прохання людини.")]
@@ -238,9 +256,20 @@ internal static class McpTools
     public static CallToolResult Restore(
         [Description("Повний шлях до порожньої або ще не створеної теки.")] string target,
         [Description(VersionArg)] string? version = null,
-        [Description("Частина шляху у версії («Документи/звіт.pdf»); порожньо — усе.")] string? filter = null,
+        [Description("Точний шлях файлу або теки у версії, як його показує files («Документи/звіти» — уся тека); порожньо — усе.")] string? filter = null,
         CancellationToken ct = default) =>
         Run("restore", () => RestoreText(target, Clean(version), Clean(filter) ?? "", ct));
+
+    [McpServerTool(Name = "assemble", Title = "Зібрати проєкти з GitHub", ReadOnly = false, Destructive = false, Idempotent = true, OpenWorld = true)]
+    [Description("Після restore: зібрати проєкти, збережені посиланням на GitHub (теки _skhovok-git), — клонувати, повернути коміти, гілки й stash із копії і покласти файли, яких бракує. Відновлених файлів не перезаписує. Потрібні інтернет, Git і доступ до репозиторіїв.")]
+    public static CallToolResult Assemble(
+        [Description("Повний шлях до відновленої теки: сам проєкт або будь-яка тека вище.")] string folder,
+        CancellationToken ct = default) =>
+        Run("assemble", () =>
+        {
+            var r = AssembleCommand.All(folder, interactive: false, _ => { }, ct);
+            return r.Failed == 0 ? r.Text : throw new InvalidOperationException($"зібрано {r.Done}, не зібрано {r.Failed}.\n{r.Text}");
+        });
 
     // ───────────── реалізація ─────────────
 
@@ -250,7 +279,7 @@ internal static class McpTools
     static Session Open()
     {
         _session ??= Session.TryResume(LocalState.Load())
-            ?? throw new InvalidOperationException("Сховище не налаштоване або ключ не збережено на цьому ПК. Людині треба відкрити Сховок і увійти з галочкою «Пам'ятати ключ».");
+            ?? throw new InvalidOperationException("Сховище не налаштоване або ключ не збережено на цьому ПК. Людині треба відкрити Сховок і увійти з галочкою «Не питати пароль на цьому комп'ютері».");
         _session.Repo.Storage.Refresh();
         return _session;
     }
@@ -415,27 +444,48 @@ internal static class McpTools
         {
             var exists = Directory.Exists(x.Path) ? "тека" : File.Exists(x.Path) ? "файл" : "НЕМАЄ НА ДИСКУ";
             sb.AppendLine($"{(x.Enabled ? "[x]" : "[ ]")} {x.Name} = {x.Path}  ({exists}, профіль {x.Profile.ToString().ToLowerInvariant()}" +
-                          (x.ExtraExcludes.Count > 0 ? $", винятки: {string.Join("; ", x.ExtraExcludes)}" : "") + ")");
+                          (x.ExtraExcludes.Count > 0 ? $", винятки: {string.Join("; ", x.ExtraExcludes)}" : "") +
+                          (x.GitHubLinks ? ", проєкти з GitHub — лише посилання" : "") + ")");
         }
         sb.Append($"Автопошук тек агентів і Obsidian: {(settings.AutoDiscover.Enabled ? "увімкнено" : "вимкнено")}.");
         return sb.ToString();
     }
 
     /// <summary>Тека з ключем і журналами та локальне сховище — у бекап не додаються.</summary>
-    static string AddSourceText(string path, string? name, string? profile)
+    static string AddSourceText(string path, string? name, string? profile, string[]? excludes, bool github)
     {
-        var prof = profile?.ToLowerInvariant() switch
-        {
-            null or "documents" => SourceProfile.Documents,
-            "code" => SourceProfile.Code,
-            "agent" => SourceProfile.Agent,
-            _ => throw new ArgumentException($"Невідомий профіль «{profile}»: documents, code або agent."),
-        };
+        var prof = ProfileOf(profile) ?? SourceProfile.Documents;
         var forbidden = Session.ServiceFolders(LocalState.Load()).ToList();
         // Під замком на свіжій версії: вікно чи бекап з автопошуком могли щойно записати своє.
-        var src = LocalState.EditSettings(s => SourceEditor.Add(s, path, name, prof, forbidden)).Result;
-        Log.Write($"Агент (MCP) додав у «Мої файли»: «{src.Name}» = {src.Path} ({src.Profile}).");
-        return $"Додано: «{src.Name}» = {src.Path}, профіль {src.Profile.ToString().ToLowerInvariant()}. Потрапить у наступний бекап.";
+        var src = LocalState.EditSettings(s =>
+        {
+            var added = SourceEditor.Add(s, path, name, prof, forbidden);
+            return excludes is { Length: > 0 } || github ? SourceEditor.Update(s, added.Path, addExcludes: excludes, gitHubLinks: github ? true : null).After : added;
+        }).Result;
+        Log.Write($"Агент (MCP) додав у «Мої файли»: «{src.Name}» = {src.Path} ({Describe(src)}).");
+        return $"Додано: «{src.Name}» = {src.Path}, {Describe(src)}. Потрапить у наступний бекап.";
+    }
+
+    static SourceProfile? ProfileOf(string? profile) => profile?.ToLowerInvariant() switch
+    {
+        null => null,
+        "documents" => SourceProfile.Documents,
+        "code" => SourceProfile.Code,
+        "agent" => SourceProfile.Agent,
+        _ => throw new ArgumentException($"Невідомий профіль «{profile}»: documents, code або agent."),
+    };
+
+    static string Describe(SourceSetting s) =>
+        (s.Enabled ? "" : "вимкнено, ") + $"профіль {s.Profile.ToString().ToLowerInvariant()}, винятки: {(s.ExtraExcludes.Count == 0 ? "немає" : string.Join("; ", s.ExtraExcludes))}" +
+        (s.GitHubLinks ? ", проєкти з GitHub — лише посилання" : "");
+
+    static string UpdateSourceText(string source, string[]? excludes, string[]? add, string[]? remove, string? profile, bool? enabled, bool? github)
+    {
+        var prof = ProfileOf(profile);
+        var (before, after) = LocalState.EditSettings(s => SourceEditor.Update(s, source, excludes, add, remove, prof, enabled, github)).Result;
+        if (before.Same(after)) return $"«{after.Name}» уже так налаштовано: {Describe(after)}.";
+        Log.Write($"Агент (MCP) змінив у «Моїх файлах» «{after.Name}» = {after.Path}: було — {Describe(before)}; стало — {Describe(after)}.");
+        return $"Змінено «{after.Name}» = {after.Path}.\nБуло: {Describe(before)}.\nСтало: {Describe(after)}.\nДіє з наступного бекапу; уже зроблені версії не змінились.";
     }
 
     static string RemoveSourceText(string source)
@@ -470,6 +520,8 @@ internal static class McpTools
         var sb = new StringBuilder($"Відновлено з версії {snap.Name} ({When(snap.TimeUtc)}) у {to}: файлів {r.Files:N0}, {Format.Bytes(r.Bytes)}, помилок {r.Errors.Count}.");
         if (r.Files == 0 && filter.Length > 0) sb.Append($" Фільтру «{filter}» не відповідає жоден файл — перевір шлях через files.");
         foreach (var e in r.Errors.Take(50)) sb.Append($"\nПОМИЛКА: {e.Path}: {e.Message}");
+        if (Core.Git.GitAssembler.Find(to) is { Count: > 0 } links)
+            sb.Append($"\nПроєктів, збережених посиланням на GitHub: {links.Count}. Щоб дістати їх цілими, виклич assemble з folder = {to}");
         return sb.ToString();
     }
 }

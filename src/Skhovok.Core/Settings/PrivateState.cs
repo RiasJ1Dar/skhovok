@@ -43,7 +43,8 @@ public static class PrivateState
             var used = real.Sources.Select(x => x.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var name = c.Name;
             for (int k = 2; used.Contains(name); k++) name = $"{c.Name} ({k})";
-            var s = new SourceSetting { Name = name, Path = c.Path, Enabled = c.Enabled, Profile = c.Profile, ExtraExcludes = [.. c.ExtraExcludes] };
+            var s = c.Copy();
+            s.Name = name;
             real.Sources.Add(s);
             added.Add(s);
         }

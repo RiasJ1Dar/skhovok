@@ -11,6 +11,8 @@ public static class SourceEditorChecks
         yield return ("MCP-джерела: тека з ключем і сховище (і все довкола них) не додаються; відносний і неіснуючий шлях — відмова", Forbidden);
         yield return ("MCP-джерела: прибрати за назвою чи шляхом, автопошук не поверне; додати знову — знято з ігнору", RemoveRules);
         yield return ("Таблиця «Що зберігати»: правки людини і зміни ззовні (агент, автопошук) зливаються, не затираються", MergeRules);
+        yield return ("Таблиця «Що зберігати»: один рядок змінили і людина, і агент — зливаються окремі поля", MergeFields);
+        yield return ("MCP-джерела: зміна винятків, профілю, увімкнено, GitHub — решта полів на місці; хибні винятки — відмова", UpdateRules);
     }
 
     static SourceSetting Src(string name, string path, bool on = true) => new() { Name = name, Path = path, Enabled = on };
@@ -39,6 +41,57 @@ public static class SourceEditorChecks
         var (dup, a3, _) = SourceEditor.MergeEdited([], [Src("Мій", @"C:\x")], [Src("x", @"C:\X\")]);
         Assert.Equal(@"Мій=C:\x", Show(dup), "той самий шлях двічі не додається");
         Assert.True(a3.Count == 0, "і не рахується доданим ззовні");
+    }
+
+    static void MergeFields()
+    {
+        SourceSetting Full(bool on, SourceProfile p, bool gh, params string[] ex) => new() { Name = "A", Path = @"C:\a", Enabled = on, Profile = p, GitHubLinks = gh, ExtraExcludes = [.. ex] };
+        SourceSetting Merge(SourceSetting was, SourceSetting table, SourceSetting disk) => SourceEditor.MergeEdited([was], [table], [disk]).Merged.Single();
+        var was = Full(true, SourceProfile.Documents, false, "x");
+        Assert.True(Merge(was, Full(false, SourceProfile.Documents, false, "x"), Full(true, SourceProfile.Code, true, "x", "artifacts")).Same(Full(false, SourceProfile.Code, true, "x", "artifacts")),
+            "людина вимкнула теку, агент додав виняток, профіль і GitHub — лишається все");
+        Assert.True(Merge(was, Full(true, SourceProfile.Documents, false, "моє"), Full(true, SourceProfile.Documents, false, "x", "агента")).Same(Full(true, SourceProfile.Documents, false, "моє")),
+            "те саме поле змінили обоє — перемагає людина");
+        Assert.True(Merge(was, was.Copy(), Full(true, SourceProfile.Documents, true)).Same(Full(true, SourceProfile.Documents, true)), "людина рядка не чіпала — зміна ззовні");
+    }
+
+    static void UpdateRules()
+    {
+        var root = Temp();
+        try
+        {
+            var a = Directory.CreateDirectory(Path.Combine(root, "Проєкт")).FullName;
+            var f = Path.Combine(root, "звіт.pdf");
+            File.WriteAllText(f, "1");
+            var s = new AppSettings();
+            SourceEditor.Add(s, a, null, SourceProfile.Code, []);
+            SourceEditor.Add(s, f, null, SourceProfile.Documents, []);
+            s.Sources[0].ExtraExcludes = ["старе:дивне"]; // записане колись у вікні
+
+            var (before, after) = SourceEditor.Update(s, "проєкт", addExcludes: ["artifacts", @"vendor\big*", "/bin", "ARTIFACTS"]);
+            Assert.Equal("старе:дивне; artifacts; vendor/big*; /bin", string.Join("; ", after.ExtraExcludes), "додані до наявних, без повторів, «\\» → «/»");
+            Assert.Equal(1, before.ExtraExcludes.Count, "«було» — окрема копія");
+            Assert.True(after.Profile == SourceProfile.Code && after.Enabled && !after.GitHubLinks && after.Path == a && after.Name == "Проєкт", "решта полів на місці");
+            SourceEditor.Update(s, a + "\\", removeExcludes: ["Artifacts"], gitHubLinks: true);
+            Assert.Equal("старе:дивне; vendor/big*; /bin", string.Join("; ", s.Sources[0].ExtraExcludes), "прибрано один, за шляхом");
+            SourceEditor.Update(s, a, profile: SourceProfile.Agent, enabled: false);
+            Assert.True(s.Sources[0] is { Profile: SourceProfile.Agent, Enabled: false, GitHubLinks: true, ExtraExcludes.Count: 3 }, "профіль і «вимкнено», решта на місці");
+            SourceEditor.Update(s, a, excludes: []);
+            Assert.Equal(0, s.Sources[0].ExtraExcludes.Count, "порожній список — прибрати всі");
+            Assert.True(AppSettings.Parse(s.Serialize()).Sources[0].Same(s.Sources[0]), "новий прапорець переживає запис у файл");
+
+            foreach (var bad in new[] { "", "*", "**", "*.*", @"C:\a", "../x", "a//b", "a;b", @"\\server\x" })
+                Assert.Throws<ArgumentException>(() => SourceEditor.Update(s, a, addExcludes: ["добре", bad]), $"виняток «{bad}»");
+            Assert.Equal(0, s.Sources[0].ExtraExcludes.Count, "після відмови список не змінено");
+            Assert.Throws<ArgumentException>(() => SourceEditor.Update(s, a), "нічого не вказано");
+            Assert.Throws<ArgumentException>(() => SourceEditor.Update(s, "немає", enabled: false), "невідома назва");
+            Assert.Throws<ArgumentException>(() => SourceEditor.Update(s, a, removeExcludes: ["немає"]), "винятку немає");
+            Assert.Throws<ArgumentException>(() => SourceEditor.Update(s, a, excludes: ["x"], addExcludes: ["y"]), "заміна й додавання разом");
+            Assert.Throws<ArgumentException>(() => SourceEditor.Update(s, f, addExcludes: ["x"]), "винятки окремому файлу");
+            SourceEditor.Update(s, f, enabled: false);
+            Assert.True(!s.Sources[1].Enabled, "файл можна вимкнути");
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     static string Temp()

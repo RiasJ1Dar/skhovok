@@ -5,7 +5,7 @@ namespace Skhovok.Core.Settings;
 /// <summary>
 /// Винятки джерела. Шаблон без «/» порівнюється з ім'ям кожної теки і файлу на будь-якій глибині
 /// («node_modules», «*.tmp»). Шаблон із «/» — шлях від кореня джерела («vendor/winapi*», «build/out»).
-/// Регістр не враховується.
+/// «/bin» — лише в самому корені джерела. Регістр не враховується.
 /// </summary>
 public sealed class Exclusions
 {
@@ -16,11 +16,12 @@ public sealed class Exclusions
     {
         foreach (var raw in patterns)
         {
-            var p = raw.Trim().Replace('\\', '/').Trim('/');
+            var full = raw.Trim().Replace('\\', '/');
+            var p = full.Trim('/');
             if (p.Length == 0) continue;
             var rx = new Regex("^" + Regex.Escape(p).Replace(@"\*", "[^/]*").Replace(@"\?", "[^/]") + "$",
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
-            (p.Contains('/') ? _byPath : _byName).Add(rx);
+            (p.Contains('/') || full.StartsWith('/') ? _byPath : _byName).Add(rx);
         }
     }
 

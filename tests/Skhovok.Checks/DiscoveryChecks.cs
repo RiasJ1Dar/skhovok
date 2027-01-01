@@ -29,7 +29,7 @@ public static class DiscoveryChecks
             ProjB = Path.Combine(Root, "Код", "bravo");
             Vault = Path.Combine(Root, "Нотатки", "Мій мозок");
             foreach (var d in new[] { Path.Combine(Home, ".claude", "projects"), Path.Combine(Home, ".claude", "worktrees", "гілка"),
-                                      Path.Combine(Home, ".codex"), Path.Combine(Home, ".grok"),
+                                      Path.Combine(Home, ".codex"), Path.Combine(Home, ".grok"), Path.Combine(Home, ".agents", "skills"),
                                       Path.Combine(Home, "Documents", "Codex", "2026-12-04", "розмова"),
                                       Path.Combine(ProjA, "src"), ProjB, Vault, Path.Combine(AppData, "obsidian") })
                 Directory.CreateDirectory(d);
@@ -78,7 +78,7 @@ public static class DiscoveryChecks
         Assert.True(AgentDiscovery.Unreadable.Count == 0, "усі конфіги прочитано: " + string.Join("; ", AgentDiscovery.Unreadable));
 
         var byPath = added.ToDictionary(a => a.Path, StringComparer.OrdinalIgnoreCase);
-        string[] expected = [Path.Combine(h.Home, ".claude"), Path.Combine(h.Home, ".claude.json"), Path.Combine(h.Home, ".codex"), h.ProjA, h.ProjB, h.Vault];
+        string[] expected = [Path.Combine(h.Home, ".claude"), Path.Combine(h.Home, ".claude.json"), Path.Combine(h.Home, ".codex"), Path.Combine(h.Home, ".grok"), Path.Combine(h.Home, ".agents"), h.ProjA, h.ProjB, h.Vault];
         foreach (var e in expected) Assert.True(byPath.ContainsKey(e), "додано " + e);
         Assert.Equal(expected.Length, added.Count, "додано рівно потрібне: " + string.Join(" | ", added.Select(a => a.Path)));
 
@@ -86,6 +86,9 @@ public static class DiscoveryChecks
         Assert.Equal("ПроєктА", byPath[h.ProjA].Name, "назва — ім'я теки");
         Assert.Equal(SourceProfile.Code, byPath[h.ProjA].Profile, "проєкт — профіль «Код»");
         Assert.Equal(SourceProfile.Agent, byPath[Path.Combine(h.Home, ".claude")].Profile, "тека агента — профіль «Агент»");
+        var grok = Exclusions.For(byPath[Path.Combine(h.Home, ".grok")]);
+        Assert.True(grok.IsExcluded("bin", "bin") && grok.IsExcluded("downloads", "downloads") && !grok.IsExcluded("skills/x/bin", "bin") && !grok.IsExcluded("memory", "memory"),
+            "Grok: програма й завантаження — ні, пам'ять і скіли (з їхніми bin) — так");
         Assert.Equal("Codex (2)", byPath[Path.Combine(h.Home, ".codex")].Name, "зайнята назва отримує номер");
         Assert.Equal("Obsidian — Мій мозок", byPath[h.Vault].Name, "сховище Obsidian");
         Assert.True(s.Sources.Count == 1 + added.Count, "додане записано в налаштування");

@@ -77,6 +77,9 @@ internal sealed partial class MainForm
 
     // ───────────── мої файли ─────────────
 
+    private readonly CheckBox _sourceDetails = Ui.Check("Показати, що саме зберігається в кожній теці (для досвідчених)");
+    internal void ShowSourceDetails(bool on) => _sourceDetails.Checked = on; // для знімків вікон (UiRender)
+
     private Control BuildSources()
     {
         Ui.Style(_grid);
@@ -87,6 +90,8 @@ internal sealed partial class MainForm
         prof.Items.AddRange(ProfileNames.Values.Cast<object>().ToArray());
         _grid.Columns.Add(prof);
         _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "excl", HeaderText = "Не зберігати (через ;)", AutoSizeMode = DataGridViewAutoSizeColumnMode.None, Width = Ui.Px(170), Visible = false });
+        _grid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "github", HeaderText = "GitHub", AutoSizeMode = DataGridViewAutoSizeColumnMode.None, Width = Ui.Px(76), Visible = false,
+            ToolTipText = "Проєкти, які є на GitHub, не зберігати цілком: лише адресу і те, чого там немає" });
         FillGrid();
         // Зміна зберігається одразу. Галочка й список — у мить вибору, а не коли людина перейде на інший рядок.
         _grid.CurrentCellDirtyStateChanged += (_, _) =>
@@ -133,11 +138,13 @@ internal sealed partial class MainForm
         _lockWhileBusy.AddRange([findNow, _forgetIgnored, _autoCheck]);
         UpdateAutoTexts();
 
-        var details = Ui.Check("Показати, що саме зберігається в кожній теці (для досвідчених)");
+        var details = _sourceDetails;
         var help = Ui.Hint("«Усе підряд» — без винятків. «Проєкт з кодом» — без проміжних файлів збірки (node_modules, bin, obj, target, .venv). " +
-                           "«ШІ-агент» — без кешів, замків і файлів входу. Свої винятки: ім'я («*.tmp») або шлях від теки («vendor/winapi*»).");
+                           "«ШІ-агент» — без кешів, замків і файлів входу. Свої винятки: ім'я («*.tmp») або шлях від теки («vendor/winapi*»).\n" +
+                           "«GitHub»: від проєктів, які там є, зберігаються лише адреса, ваші коміти поза GitHub, змінені файли й файли поза git — решту дасть GitHub. " +
+                           "Це звіряється під час кожного бекапу; за будь-якого сумніву проєкт зберігається цілком. Але якщо проєкт зникне і з комп'ютера, і з GitHub, незмінених файлів у такій копії не буде.");
         help.Visible = false;
-        details.CheckedChanged += (_, _) => _grid.Columns["profile"]!.Visible = _grid.Columns["excl"]!.Visible = help.Visible = details.Checked;
+        details.CheckedChanged += (_, _) => _grid.Columns["profile"]!.Visible = _grid.Columns["excl"]!.Visible = _grid.Columns["github"]!.Visible = help.Visible = details.Checked;
 
         var bottom = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, Margin = new Padding(0) };
         bottom.Controls.AddRange([Ui.Row(_autoCheck, findNow, _forgetIgnored), details, help]);

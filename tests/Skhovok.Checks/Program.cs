@@ -25,7 +25,7 @@ var checks = CryptoChecks.All()
     .Concat(DiscoveryChecks.All())
     .Concat(StateChecks.All()).Concat(PrivateStateChecks.All())
     .Concat(UpdateChecks.All())
-    .Concat(SourceEditorChecks.All())
+    .Concat(SourceEditorChecks.All()).Concat(GitLinkChecks.All())
     .Where(c => only is null || c.Name.Contains(only, StringComparison.OrdinalIgnoreCase))
     .ToList();
 

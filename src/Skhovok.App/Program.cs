@@ -52,6 +52,11 @@ static class Program
         }
         if (args.Length > 0 && args[0] is "backup" or "check" or "restore" or "receive")
             return RunCommand(args);
+        if (args.Length > 0 && args[0] == "assemble")
+        {
+            AttachConsole(-1);
+            return AssembleCommand.Run(args[1..]);
+        }
         if (args.Length > 0 && args[0] == "gdrive")
             return GDriveCommand.Run(args[1..]);
         if (args.Length > 0 && args[0] == "selftest")
@@ -119,7 +124,7 @@ static class Program
     /// <summary>
     /// Режим без вікна: <c>Skhovok.exe backup [--scheduled] [--if-due]</c>, <c>Skhovok.exe check [--full]</c>,
     /// <c>Skhovok.exe receive [--scheduled] [--if-due]</c> — забрати нове з тек інших ПК.
-    /// Потрібен збережений на ПК ключ (галочка «пам'ятати ключ»). Результат — у журналі і коді виходу.
+    /// Потрібен збережений на ПК ключ (галочка «Не питати пароль на цьому комп'ютері»). Результат — у журналі і коді виходу.
     /// <c>--if-due</c> — бекап лише якщо після призначеного моменту (напр. неділя 21:00) вдалого ще не було:
     /// так Планувальник може смикати програму щодня і при вході в Windows, а прострочений бекап доганяється.
     /// </summary>
@@ -150,7 +155,7 @@ static class Program
             }
             var adopted = args[0] == "backup" ? PackageEscape.AdoptPrivateCopies() : null; // до читання налаштувань сесією
             using var session = Session.TryResume(local)
-                ?? throw new InvalidOperationException("Сховище не налаштоване або ключ не збережено на цьому ПК. Відкрийте Сховок і увійдіть з галочкою «Пам'ятати ключ».");
+                ?? throw new InvalidOperationException("Сховище не налаштоване або ключ не збережено на цьому ПК. Відкрийте Сховок і увійдіть з галочкою «Не питати пароль на цьому комп'ютері».");
             if (adopted is not null) Say(adopted);
             var p = new BackupProgress();
             using var cts = new CancellationTokenSource();
@@ -204,6 +209,8 @@ static class Program
                 var r = session.Restore(snap, to, filter, Core.Restore.ExistingFileMode.Skip, p, cts.Token);
                 Say($"Відновлено з версії {snap.TimeUtc.ToLocalTime():dd.MM.yyyy HH:mm} у {to}: файлів {r.Files:N0}, {Format.Bytes(r.Bytes)}, помилок {r.Errors.Count}.");
                 foreach (var e in r.Errors) Say($"ПОМИЛКА: {e.Path}: {e.Message}");
+                if (Core.Git.GitAssembler.Find(to) is { Count: > 0 } links)
+                    Say($"Проєктів, збережених посиланням на GitHub: {links.Count}. Зібрати їх: Skhovok.exe assemble \"{to}\"");
                 code = r.Ok ? 0 : 1;
             }
             else

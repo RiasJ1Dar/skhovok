@@ -140,7 +140,7 @@ internal sealed partial class MainForm
             var s = list[i];
             if ((r.Cells["on"].Value is true) != s.Enabled || (r.Cells["name"].Value as string ?? "") != s.Name ||
                 (r.Cells["path"].Value as string ?? "") != s.Path || (r.Cells["profile"].Value as string) != ProfileNames[s.Profile] ||
-                (r.Cells["excl"].Value as string ?? "") != string.Join("; ", s.ExtraExcludes))
+                (r.Cells["excl"].Value as string ?? "") != string.Join("; ", s.ExtraExcludes) || (r.Cells["github"].Value is true) != s.GitHubLinks)
                 return false;
         }
         return true;
@@ -157,20 +157,20 @@ internal sealed partial class MainForm
             _gridBase = _s.Settings.Clone().Sources;
             _grid.Rows.Clear();
             foreach (var src in _s.Settings.Sources)
-                AddRow(src.Enabled, src.Name, src.Path, src.Profile, string.Join("; ", src.ExtraExcludes));
+                AddRow(src.Enabled, src.Name, src.Path, src.Profile, string.Join("; ", src.ExtraExcludes), src.GitHubLinks);
             _grid.ClearSelection();
         }
         finally { _filling = false; }
     }
 
     /// <summary>Рядок джерела. Для окремого файлу «що пропускати» і винятки не мають сенсу — їх не редагують.</summary>
-    private void AddRow(bool on, string name, string path, SourceProfile profile, string excl)
+    private void AddRow(bool on, string name, string path, SourceProfile profile, string excl, bool github = false)
     {
-        var i = _grid.Rows.Add(on, name, path, ProfileNames[profile], excl);
+        var i = _grid.Rows.Add(on, name, path, ProfileNames[profile], excl, github);
         if (File.Exists(path))
         {
             var r = _grid.Rows[i];
-            r.Cells["profile"].ReadOnly = r.Cells["excl"].ReadOnly = true;
+            r.Cells["profile"].ReadOnly = r.Cells["excl"].ReadOnly = r.Cells["github"].ReadOnly = true;
             r.Cells["profile"].Style.ForeColor = r.Cells["excl"].Style.ForeColor = Ui.Muted;
             r.Cells["path"].ToolTipText = "Окремий файл — у версіях лежить у теці «" + name + "»";
         }
@@ -327,6 +327,7 @@ internal sealed partial class MainForm
                 Path = r.Cells["path"].Value as string ?? "",
                 Profile = ProfileNames.FirstOrDefault(kv => kv.Value == r.Cells["profile"].Value as string, new(SourceProfile.Documents, "")).Key,
                 ExtraExcludes = (r.Cells["excl"].Value as string ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList(),
+                GitHubLinks = r.Cells["github"].Value is true,
             });
         }
         var dup = list.GroupBy(s => s.Name, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1);
@@ -521,7 +522,31 @@ internal sealed partial class MainForm
             return r.Ok
                 ? $"Відновлено {what}: {r.Files:N0} {Plural(r.Files, "файл", "файли", "файлів")}, кожен звірено з копією." + (r.Skipped > 0 ? $" Уже були в теці й не змінені: {r.Skipped:N0}." : "")
                 : $"Відновлено з помилками: {r.Errors.Count}. Перша: {r.Errors[0].Path}: {r.Errors[0].Message}";
-        }, afterOk: () => Process.Start("explorer.exe", d.SelectedPath));
+        }, afterOk: () =>
+        {
+            Process.Start("explorer.exe", d.SelectedPath);
+            OfferAssemble(d.SelectedPath);
+        });
+    }
+
+    /// <summary>У відновленому є проєкти, збережені посиланням на GitHub: зібрати їх одразу чи колись потім.</summary>
+    private async void OfferAssemble(string folder)
+    {
+        List<string> links;
+        try { links = await this.OffUi(() => Core.Git.GitAssembler.Find(folder)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { AppendLog("Не вдалося пошукати проєкти з GitHub: " + ex.Message); return; }
+        if (links.Count == 0 || IsDisposed) return;
+        var names = string.Join("\n", links.Take(8).Select(l => "  • " + Path.GetFileName(l))) + (links.Count > 8 ? $"\n  …і ще {links.Count - 8}" : "");
+        if (!Ui.Ask(this, "Зібрати проєкти з GitHub?",
+                $"Ці проєкти збережено посиланням: у копії — лише те, чого немає на GitHub.\n\n{names}\n\nЗібрати їх зараз? Потрібні інтернет і Git; GitHub може попросити увійти. " +
+                "Відновлені файли не зміняться. Зібрати можна й пізніше — у теці кожного проєкту є файл «ЯК ЗІБРАТИ».", "Зібрати", "Пізніше")) return;
+        RunOp("Збирання проєктів з GitHub", (p, ct) =>
+        {
+            var r = AssembleCommand.All(folder, interactive: true, p.Info, ct);
+            return r.Failed == 0
+                ? $"Зібрано {r.Done} {Plural(r.Done, "проєкт", "проєкти", "проєктів")} з GitHub."
+                : $"Зібрано проєктів: {r.Done}, не вдалося: {r.Failed}. Причини — у журналі; відновлені файли на місці.";
+        });
     }
 
     internal void RunOp(string title, Func<BackupProgress, CancellationToken, string> work, Action? afterOk = null)

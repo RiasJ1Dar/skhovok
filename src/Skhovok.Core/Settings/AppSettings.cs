@@ -23,6 +23,19 @@ public sealed class SourceSetting
     public SourceProfile Profile { get; set; } = SourceProfile.Documents;
     /// <summary>Додаткові винятки: ім'я теки/файлу (можна з * і ?) або шлях від кореня джерела з «/».</summary>
     public List<string> ExtraExcludes { get; set; } = [];
+    /// <summary>
+    /// Проєкти git, які є на GitHub, не зберігати цілком: лише посилання і те, чого там немає (коміти, зміни, файли поза git).
+    /// Вмикає людина для окремої теки.
+    /// </summary>
+    public bool GitHubLinks { get; set; }
+
+    public SourceSetting Copy() => new()
+    {
+        Enabled = Enabled, Name = Name, Path = Path, Profile = Profile, ExtraExcludes = [.. ExtraExcludes], GitHubLinks = GitHubLinks,
+    };
+
+    public bool Same(SourceSetting o) =>
+        Enabled == o.Enabled && Name == o.Name && Path == o.Path && Profile == o.Profile && ExtraExcludes.SequenceEqual(o.ExtraExcludes) && GitHubLinks == o.GitHubLinks;
 }
 
 /// <summary>Кольори вікон: як у Windows, світлі, темні або чорні (AMOLED).</summary>

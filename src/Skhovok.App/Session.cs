@@ -520,10 +520,19 @@ public sealed class Session : IDisposable
                 catch (IOException ex) { p.Info("Не вдалося скопіювати програму в сховище: " + ex.Message); Log.Write("Копія програми: " + ex.Message); }
                 Repo.Checksums.Flush(); // налаштування і копія програми — теж у SHA256SUMS
                 var summary = $"знімок {snap.Name}: файлів {snap.FileCount:N0}, нових {Format.Bytes(snap.NewBytes)}, помилок {snap.Errors.Count}";
+                if (engine.GitLinks.Count > 0)
+                {
+                    var linked = engine.GitLinks.Where(l => l.Linked).ToList();
+                    summary += $"; проєктів лише посиланням на GitHub: {linked.Count} (не зберігалося {Format.Bytes(linked.Sum(l => l.SkippedBytes))})";
+                    // Чому проєкт збережено цілком — у журнал: людина просила посилання і має бачити, де їх не вийшло.
+                    foreach (var l in engine.GitLinks)
+                        Log.Write(l.Linked ? $"   GitHub: «{l.Path}» — {l.Project.Link!.Url}, {l.Project.Link.HeadTitle}, комітів поза GitHub: {l.Project.Link.UnpublishedCommits}"
+                                           : $"   GitHub: «{l.Path}» збережено цілком — {l.Project.Reason}");
+                }
                 if (verify) summary += $"; хеші звірено, змінено без зміни дати: {Interlocked.Read(ref p.SilentChanges):N0}";
 
                 // Сторож: масова зміна файлів за один раз — тривога і заборона чистки до перевірки людиною.
-                var guard = ChangeGuard.Evaluate(previous, snap, Settings.Guard);
+                var guard = ChangeGuard.Evaluate(previous, snap, Settings.Guard, Settings.Sources, engine.GitLinks);
                 LastGuard = guard;
                 if (previous is not null) p.Info("Зміни: " + guard.Summary + ".");
                 if (guard.Suspicious)
