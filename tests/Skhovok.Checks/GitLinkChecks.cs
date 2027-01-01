@@ -83,12 +83,17 @@ public static class GitLinkChecks
             File.WriteAllText(p, text);
         }
 
-        /// <summary>Файли «старші за бекап»: щойно змінені в посилання не йдуть навмисно.</summary>
+        /// <summary>
+        /// Файли «старші за бекап»: щойно змінені в посилання не йдуть навмисно. Кожен виклик дає іншу секунду: git порівнює
+        /// час із точністю до секунди і не помітив би підробленого часу, якщо збіглася ще й довжина (так падав CI).
+        /// </summary>
         public static void Age(string dir)
         {
+            var time = DateTime.UtcNow.AddHours(-1).AddSeconds(2 * ++_aged);
             foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).Where(f => !f.Contains(@"\.git\")))
-                if (File.GetLastWriteTimeUtc(f) > DateTime.UtcNow.AddMinutes(-30)) File.SetLastWriteTimeUtc(f, DateTime.UtcNow.AddHours(-1));
+                if (File.GetLastWriteTimeUtc(f) > DateTime.UtcNow.AddMinutes(-30)) File.SetLastWriteTimeUtc(f, time);
         }
+        private static int _aged;
 
         public Snapshot Backup()
         {
