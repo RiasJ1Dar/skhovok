@@ -21,6 +21,7 @@ public static class UpdateChecks
         yield return ("Оновлення: формат 3 з 0.7.0 — лічильник, строк дії; не той формат для версії — відхилено", Format3Rules);
         yield return ("Оновлення: качаються лише змінені файли, підмінений блоб не потрапляє на диск", CheckAndStage);
         yield return ("Оновлення: відкат повертає старі файли, прибираються лише .old від оновлення", SwapAndRollback);
+        yield return ("Оновлення: друге поспіль проходить, поки процеси з попередніх версій ще працюють", SwapWhileOldRuns);
         yield return ("Оновлення: маніфест від справжнього `ota-sign publish` приймається", RealOtaSign);
     }
 
@@ -219,6 +220,67 @@ public static class UpdateChecks
             Assert.True(File.Exists(Path.Combine(install, "чуже.old")), "чужий .old у теці не чіпається");
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    /// <summary>
+    /// MCP-сервер живе стільки, скільки відкритий чат, тож переживає оновлення і тримає свій образ — «Skhovok.exe.old».
+    /// Наступне оновлення не мусить через це падати (0.7.2 → 0.8.0: «Access to the path …Skhovok.exe.old is denied»).
+    /// Процеси тут справжні: копія cmd.exe, що чекає на ввід. Звичайне відкриття файлу поводиться інакше, ніж запущений exe.
+    /// </summary>
+    static void SwapWhileOldRuns()
+    {
+        if (!OperatingSystem.IsWindows()) throw new SkipException("запущений exe блокує файл лише на Windows.");
+        var root = Path.Combine(Path.GetTempPath(), "skhovok-busy-" + Guid.NewGuid().ToString("N")[..8]);
+        var running = new List<Process>();
+        try
+        {
+            var install = Directory.CreateDirectory(Path.Combine(root, "app")).FullName;
+            var stage = Directory.CreateDirectory(Path.Combine(root, "stage")).FullName;
+            var exe = Path.Combine(install, "Skhovok.exe");
+            var cmd = File.ReadAllBytes(Path.Combine(Environment.SystemDirectory, "cmd.exe"));
+            byte[] Version(byte n) => [.. cmd, n]; // дописаний байт запуску не заважає, а «версії» розрізняє
+            void Start()
+            {
+                var p = Process.Start(new ProcessStartInfo(exe, "/d /q /k") { RedirectStandardInput = true, RedirectStandardOutput = true, CreateNoWindow = true })!;
+                running.Add(p);
+                Assert.True(!p.WaitForExit(300), "процес зі старого образу працює");
+            }
+            IReadOnlyList<SwappedFile> Update(byte n)
+            {
+                var data = Version(n);
+                File.WriteAllBytes(Path.Combine(stage, "Skhovok.exe"), data);
+                return UpdateSwap.Apply(stage, install, [new("Skhovok.exe", Sha(data), data.Length)]);
+            }
+            int Olds() => Directory.EnumerateFiles(install, "*.old").Count();
+
+            File.WriteAllBytes(exe, Version(1));
+            File.WriteAllBytes(Path.Combine(install, "Skhovok.exe.мій.old"), [7]); // схожа назва, але не від оновлення
+            Start();
+            Assert.Equal(1, UpdateSwap.CleanupOld(UpdateSwap.OldFiles(Update(2))).Count, "образ версії 1 зайнятий");
+            Start();
+
+            var swapped = Update(3);
+            Assert.True(File.ReadAllBytes(exe).SequenceEqual(Version(3)), "друге оновлення лягло, хоча .old зайнятий");
+            UpdateSwap.Rollback(swapped);
+            Assert.True(File.ReadAllBytes(exe).SequenceEqual(Version(2)), "відкат повертає попередню версію, а не найстарішу");
+            Assert.Equal(2, Olds(), "після відкату — лише зайнятий образ версії 1 і чужий файл");
+
+            swapped = Update(3);
+            Start();
+            swapped = Update(4);
+            var old = UpdateSwap.OldFiles(swapped);
+            Assert.Equal(3, UpdateSwap.CleanupOld(old).Count, "у списку прибирання — всі зайняті образи, і давніші теж");
+
+            foreach (var p in running) { p.Kill(); p.WaitForExit(); }
+            Assert.Equal(0, UpdateSwap.CleanupOld(old).Count, "процеси завершились — прибрано все");
+            Assert.Equal(1, Olds(), "чужий .old лишився");
+            Assert.True(File.ReadAllBytes(exe).SequenceEqual(Version(4)), "на місці — остання версія");
+        }
+        finally
+        {
+            foreach (var p in running) { if (!p.HasExited) { p.Kill(); p.WaitForExit(); } p.Dispose(); }
+            Directory.Delete(root, recursive: true);
+        }
     }
 
     /// <summary>
